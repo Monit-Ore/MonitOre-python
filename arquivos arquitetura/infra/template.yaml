@@ -1,0 +1,223 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  MonitOre - bucket unico (bronze/silver/gold). Limpeza e tratamento da torre
+  por evento S3; lote agendado gera todas as dashboards na gold.
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Nome do bucket S3 unico do pipeline
+  DbHost:
+    Type: String
+    NoEcho: true
+    Description: Host do MySQL (Precision/ RDS)
+  DbPort:
+    Type: Number
+    Default: 3306
+  DbUser:
+    Type: String
+    NoEcho: true
+  DbPassword:
+    Type: String
+    NoEcho: true
+  DbName:
+    Type: String
+    Default: monitore
+  VpcId:
+    Type: String
+    Default: ''
+    Description: Deixe vazio se o MySQL nao exigir VPC; informe para AWSLambdaVPCAccessExecutionRole
+  SubnetIds:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: Subnets privadas com rota para o MySQL
+  SecurityGroupIds:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: Security groups com acesso ao MySQL
+  LoteScheduleExpression:
+    Type: String
+    Default: rate(15 minutes)
+    Description: Frequencia do lote que gera todas as dashboards
+
+Conditions:
+  UsaVpc: !Not [!Equals [!Ref VpcId, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Bucket unico: bronze -> silver -> gold
+  # ---------------------------------------------------------------------------
+  Bucket:
+    Type: AWS::S3::Bucket
+    DependsOn:
+      - LimpezaInvokePermission
+      - TratamentoInvokePermission
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref BucketName
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: 's3:ObjectCreated:*'
+            Function: !GetAtt LimpezaFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: bronze/
+                  - Name: suffix
+                    Value: .csv
+          - Event: 's3:ObjectCreated:*'
+            Function: !GetAtt TratamentoFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: silver/
+                  - Name: suffix
+                    Value: _hardware.csv
+
+  LimpezaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref LimpezaFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub 'arn:aws:s3:::${BucketName}'
+
+  TratamentoInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref TratamentoFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub 'arn:aws:s3:::${BucketName}'
+
+  # ---------------------------------------------------------------------------
+  # Limpeza: bronze/*.csv -> silver/*.csv
+  # ---------------------------------------------------------------------------
+  LimpezaFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-limpeza'
+      CodeUri: ../dist/limpeza.zip
+      Handler: limpeza.lambda_handler
+      Runtime: python3.13
+      Timeout: 120
+      MemorySize: 256
+      VpcConfig:
+        Fn::If:
+          - UsaVpc
+          - SubnetIds: !Ref SubnetIds
+            SecurityGroupIds: !Ref SecurityGroupIds
+          - !Ref AWS::NoValue
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub 'arn:aws:s3:::${BucketName}/*'
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !Sub 'arn:aws:s3:::${BucketName}'
+
+  # ---------------------------------------------------------------------------
+  # Tratamento por objeto: silver/*_hardware.csv -> gold/... + latest.json
+  # ---------------------------------------------------------------------------
+  TratamentoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-tratamento'
+      CodeUri: ../dist/tratamento.zip
+      Handler: tratamento.lambda_handler
+      Runtime: python3.13
+      Timeout: 120
+      MemorySize: 512
+      Environment:
+        Variables:
+          S3_BUCKET: !Ref BucketName
+          DB_HOST: !Ref DbHost
+          DB_PORT: !Ref DbPort
+          DB_USER: !Ref DbUser
+          DB_PASSWORD: !Ref DbPassword
+          DB_DATABASE: !Ref DbName
+      VpcConfig:
+        Fn::If:
+          - UsaVpc
+          - SubnetIds: !Ref SubnetIds
+            SecurityGroupIds: !Ref SecurityGroupIds
+          - !Ref AWS::NoValue
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub 'arn:aws:s3:::${BucketName}/*'
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !Sub 'arn:aws:s3:::${BucketName}'
+
+  # ---------------------------------------------------------------------------
+  # Lote agendado: todas as dashboards (Amanda, Duda, Arthur e torre)
+  # ---------------------------------------------------------------------------
+  TratamentoLoteFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-tratamento-lote'
+      CodeUri: ../dist/tratamento.zip
+      Handler: tratamento.lote_handler
+      Runtime: python3.13
+      Timeout: 900
+      MemorySize: 1024
+      ReservedConcurrentExecutions: 1
+      Environment:
+        Variables:
+          S3_BUCKET: !Ref BucketName
+          DB_HOST: !Ref DbHost
+          DB_PORT: !Ref DbPort
+          DB_USER: !Ref DbUser
+          DB_PASSWORD: !Ref DbPassword
+          DB_DATABASE: !Ref DbName
+      VpcConfig:
+        Fn::If:
+          - UsaVpc
+          - SubnetIds: !Ref SubnetIds
+            SecurityGroupIds: !Ref SecurityGroupIds
+          - !Ref AWS::NoValue
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub 'arn:aws:s3:::${BucketName}/*'
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !Sub 'arn:aws:s3:::${BucketName}'
+      Events:
+        Lote:
+          Type: Schedule
+          Properties:
+            Schedule: !Ref LoteScheduleExpression
+            Enabled: true
+            Input: !Sub |
+              {"bucket": "${BucketName}", "sem_banco": false}
+
+Outputs:
+  Bucket:
+    Description: Bucket unico bronze/silver/gold
+    Value: !Ref Bucket
+  FuncaoLimpeza:
+    Value: !Ref LimpezaFunction
+  FuncaoTratamento:
+    Value: !Ref TratamentoFunction
+  FuncaoTratamentoLote:
+    Value: !Ref TratamentoLoteFunction

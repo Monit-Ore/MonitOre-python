@@ -1,24 +1,153 @@
+"""Captura real de hardware/processos e envio para bronze/ do bucket unico."""
+
 from getpass import getpass
+import argparse
 import csv
 import os
 import socket
+import sys
 import time
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timezone
+
+import boto3
+from botocore.exceptions import ClientError
 import mysql.connector
 import psutil
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CAMADAS = ("bronze", "silver", "gold")
+
+
+def carregar_env():
+    """Carrega .env.dev/.env da raiz do projeto (uso local)."""
+    for nome in (".env.dev", ".env"):
+        caminho = os.path.normpath(os.path.join(BASE_DIR, "..", nome))
+        if not os.path.exists(caminho):
+            continue
+        with open(caminho, "r", encoding="utf-8") as arquivo:
+            for linha in arquivo:
+                texto = linha.strip()
+                if not texto or texto.startswith("#") or "=" not in texto:
+                    continue
+                chave, valor = texto.split("=", 1)
+                os.environ.setdefault(
+                    chave.strip(),
+                    valor.strip().strip('"').strip("'"),
+                )
+
+
+carregar_env()
 
 TOTAL_REGISTROS_LIMITE = 50
 INTERVALO_SEGUNDOS = 10
 
 # conexão com o mysql
 CONFIG_BANCO = {
-    "host": os.getenv("MYSQL_HOST"),
-    "port": int(os.getenv("MYSQL_PORT", "3306")),
-    "user": os.getenv("MYSQL_USER"),
-    "password": os.getenv("MYSQL_PASSWORD") or getpass("senha do mysql: "),
-    "database": os.getenv("MYSQL_DATABASE", "monitore"),
+    "host": os.getenv("DB_HOST") or os.getenv("MYSQL_HOST"),
+    "port": int(os.getenv("DB_PORT") or os.getenv("MYSQL_PORT") or "3306"),
+    "user": os.getenv("DB_USER") or os.getenv("MYSQL_USER"),
+    "password": (
+        os.getenv("DB_PASSWORD")
+        or os.getenv("MYSQL_PASSWORD")
+        or (getpass("senha do mysql: ") if sys.stdin.isatty() else "")
+    ),
+    "database": (
+        os.getenv("DB_DATABASE") or os.getenv("MYSQL_DATABASE") or "monitore"
+    ),
 }
+
+
+def criar_cliente_s3():
+    parametros = {"region_name": os.getenv("AWS_REGION")}
+    chave = os.getenv("AWS_ACCESS_KEY_ID")
+    segredo = os.getenv("AWS_SECRET_ACCESS_KEY")
+    token = os.getenv("AWS_SESSION_TOKEN")
+    if chave and segredo:
+        parametros["aws_access_key_id"] = chave
+        parametros["aws_secret_access_key"] = segredo
+        if token:
+            parametros["aws_session_token"] = token
+    return boto3.client("s3", **parametros)
+
+
+def chave_objeto(camada, hostname, instante=None, tipo=None, extensao="csv"):
+    """Monta {camada}/{hostname}/AAAA/MM/DD/{hostname}_AAAAMMDD-HHMMSS[_tipo].ext."""
+    camada = str(camada or "").strip().lower()
+    if camada not in CAMADAS:
+        raise ValueError(f"camada invalida: {camada}")
+    hostname = str(hostname or "").strip()
+    if not hostname or "/" in hostname or "\\" in hostname:
+        raise ValueError("hostname invalido")
+
+    if instante is None:
+        instante = datetime.now(timezone.utc)
+    elif isinstance(instante, datetime):
+        instante = (
+            instante.replace(tzinfo=timezone.utc)
+            if instante.tzinfo is None
+            else instante
+        ).astimezone(timezone.utc)
+    else:
+        instante = datetime.fromisoformat(
+            str(instante).strip().replace("Z", "+00:00")
+        ).astimezone(timezone.utc)
+
+    sufixo = f"_{tipo}" if tipo else ""
+    return (
+        f"{camada}/{hostname}/{instante:%Y/%m/%d}/"
+        f"{hostname}_{instante:%Y%m%d-%H%M%S}{sufixo}.{extensao}"
+    )
+
+
+def objeto_existe(cliente, bucket, chave):
+    try:
+        cliente.head_object(Bucket=bucket, Key=chave)
+        return True
+    except ClientError as erro:
+        if erro.response.get("Error", {}).get("Code") in (
+            "404", "NotFound", "NoSuchKey"
+        ):
+            return False
+        raise
+
+
+def enviar_para_bronze(
+    hostname, instante, arquivo_processos, arquivo_hardware,
+    bucket=None, cliente=None
+):
+    """Envia processos e depois hardware; nunca sobrescreve objeto existente."""
+    bucket = bucket or os.getenv("S3_BUCKET")
+    if not bucket:
+        print("S3_BUCKET nao configurado; CSVs mantidos apenas localmente.")
+        return []
+
+    cliente = cliente or criar_cliente_s3()
+    resultados = []
+    for tipo, caminho in (
+        ("processos", arquivo_processos),
+        ("hardware", arquivo_hardware),
+    ):
+        chave = chave_objeto("bronze", hostname, instante, tipo=tipo)
+        try:
+            if objeto_existe(cliente, bucket, chave):
+                print(f"objeto existente, CSV local mantido: {chave}")
+                resultados.append((chave, False))
+                continue
+            with open(caminho, "rb") as arquivo:
+                cliente.put_object(
+                    Bucket=bucket,
+                    Key=chave,
+                    Body=arquivo,
+                    ContentType="text/csv",
+                    IfNoneMatch="*",
+                )
+            print(f"enviado para bronze: {chave}")
+            resultados.append((chave, True))
+        except Exception as erro:
+            print(f"falha ao enviar {chave}: {erro}. CSV local mantido: {caminho}")
+            resultados.append((chave, False))
+    return resultados
 
 CABECALHO_HARDWARE = [
     "RODADA",
@@ -264,12 +393,15 @@ def obter_uso_disco():
     return round((usado_bytes / total_bytes) * 100, 2)
 
 
-def main():
+def main(
+    hostname=None, instante=None, bucket=None, cliente_s3=None,
+    enviar_s3=True
+):
     print("=" * 60)
     print("MONIT ORE - CAPTURA DE HARDWARE E PROCESSOS")
     print("=" * 60)
 
-    identificador_pc = socket.gethostname().strip()
+    identificador_pc = str(hostname or socket.gethostname()).strip()
 
     if not identificador_pc:
         raise ValueError("nao foi possivel identificar o hostname")
@@ -289,6 +421,11 @@ def main():
     identificador_data = datetime.now().strftime(
         "%d-%m-%Y_%H-%M-%S"
     )
+    capturado_em = (
+        instante if isinstance(instante, datetime) else datetime.now(timezone.utc)
+    )
+    if capturado_em.tzinfo is None:
+        capturado_em = capturado_em.replace(tzinfo=timezone.utc)
 
     arquivo_hardware = (
         f"{identificador_data}_CAPTURA_HARDWARE.csv"
@@ -410,6 +547,43 @@ def main():
     print(f"processos: {arquivo_processos}")
     print("=" * 60)
 
+    if enviar_s3:
+        enviar_para_bronze(
+            identificador_pc,
+            capturado_em,
+            arquivo_processos,
+            arquivo_hardware,
+            bucket=bucket,
+            cliente=cliente_s3,
+        )
+    return arquivo_hardware, arquivo_processos
+
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(
+        description="Captura MonitOre: CSVs locais e envio para bronze/ no S3"
+    )
+    parser.add_argument(
+        "--hostname", default=None,
+        help="hostname da captura (padrao: maquina local)",
+    )
+    parser.add_argument(
+        "--bucket", default=None, help="bucket S3 (padrao: S3_BUCKET)",
+    )
+    parser.add_argument(
+        "--sem-s3", action="store_true", help="nao envia os CSVs para o S3",
+    )
+    parser.add_argument(
+        "--instante", default=None,
+        help="ISO UTC da captura (ex.: 2026-10-31T17:44:19Z)",
+    )
+    args = parser.parse_args()
+    instante = None
+    if args.instante:
+        instante = datetime.fromisoformat(args.instante.replace("Z", "+00:00"))
+    main(
+        hostname=args.hostname,
+        instante=instante,
+        bucket=args.bucket,
+        enviar_s3=not args.sem_s3,
+    )

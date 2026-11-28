@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+dist/
+samconfig.toml
+.env
+.env.*
