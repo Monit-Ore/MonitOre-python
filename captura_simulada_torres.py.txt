@@ -1,0 +1,489 @@
+#!/usr/bin/env python3  # permite executar diretamente em sistemas Unix; no Windows use python script.py
+"""Gera capturas simuladas de hardware/processos para todas as torres do MySQL.
+
+Criado no mesmo formato de `captura.py`, mas sem `psutil`:
+- consulta `torre` + `PC_Industrial` no MySQL;
+- gera capturas dos últimos 30 dias para cada torre;
+- nos primeiros 25 dias, captura por hora; nos últimos 5, a cada 5 minutos;
+- mantém `CABECALHO_HARDWARE` e `CABECALHO_PROCESSOS` exatamente;
+- grava CSVs `utf-8-sig`, `;`, em `dados_simulados/`;
+- envia também para `bronze/` no `S3_BUCKET` (`--sem-s3` desativa);
+- usa seno/cosseno + ruído determinístico para todos os valores oscilantes.
+
+Exemplo:
+    python MonitOre-python/captura_simulada_torres.py
+"""  # finaliza o docstring do módulo
+
+from __future__ import annotations  # permite anotações de tipo modernas em Python 3.9+
+
+import argparse  # lê argumentos da linha de comando
+import csv  # escreve CSVs com cabeçalho, `;`, `utf-8-sig`
+import math  # usa seno/cosseno para oscilação determinística
+import os  # lê variáveis de ambiente `DB_*`/`MYSQL_*`
+import random  # gera ruído determinístico por seed, sem aleatoriedade irreprodutível
+import re  # sanitiza hostname para nome de arquivo
+from datetime import datetime, timedelta, timezone  # calcula últimos 30 dias, rodadas e chaves UTC no S3
+from pathlib import Path  # cria pasta `dados_simulados` e caminhos portáveis
+
+import boto3  # cliente S3 da AWS; produção usa role IAM
+from botocore.exceptions import ClientError  # erros S3 (`404`, `NoSuchKey`, `NotFound`, etc.)
+import mysql.connector  # driver MySQL (`mysql-connector-python`)
+
+BASE_DIR = Path(__file__).resolve().parent  # pasta `MonitOre-python`
+RAIZ = BASE_DIR.parent  # pasta superior, usada como fallback de ambiente e para saída
+DESTINO_PADRAO = RAIZ / "dados_simulados"  # pasta nova pedida para os CSVs simulados
+
+CABECALHO_HARDWARE = [  # mesmos campos de `captura.CABECALHO_HARDWARE`, na mesma ordem
+    "RODADA",  # número da rodada dentro da captura
+    "PC_INDUSTRIAL",  # hostname/identificador do PC industrial da torre
+    "DATA",  # data local `DD/MM/AAAA`
+    "HORA",  # hora local `HH:MM:SS`
+    "CPU_TOTAL_PCT",  # CPU total percentual oscilante
+    "RAM_TOTAL_PCT",  # RAM total percentual oscilante
+    "RAM_TOTAL_MB",  # RAM total em MB, com leve variação
+    "DISCO_TOTAL_PCT",  # disco total percentual oscilante
+    "QTD_PROCESSOS",  # quantidade de processos simulados nesta captura
+]  # fecha lista `CABECALHO_HARDWARE`
+
+CABECALHO_PROCESSOS = [  # mesmos campos de `captura.CABECALHO_PROCESSOS`, na mesma ordem
+    "RODADA",  # número da rodada dentro da captura
+    "PC_INDUSTRIAL",  # hostname/identificador do PC industrial da torre
+    "DATA",  # data local `DD/MM/AAAA`
+    "HORA",  # hora local `HH:MM:SS`
+    "PID",  # PID simulado
+    "PROCESSO",  # nome do processo simulado
+    "PROC_CPU_ABSOLUTA_PCT",  # CPU absoluta do processo
+    "PROC_CPU_GLOBAL_PCT",  # CPU global = absoluta / CPUs lógicas
+    "PROC_RAM_PCT",  # percentual de RAM do processo
+    "PROC_RAM_MB",  # RAM em MB do processo
+]  # fecha lista `CABECALHO_PROCESSOS`
+
+TOTAL_REGISTROS_LIMITE = 50  # mesmo padrão de `captura.TOTAL_REGISTROS_LIMITE`: 50 rodadas por captura
+INTERVALO_SEGUNDOS = 10  # mesmo padrão de `captura.INTERVALO_SEGUNDOS`: 10 segundos entre rodadas
+DIAS_CAPTURA_RECENTE = 5
+CAPTURAS_POR_DIA_HISTORICO = 24  # uma captura por hora
+CAPTURAS_POR_DIA_RECENTE = 288  # uma captura a cada 5 minutos
+
+# Janela diária de incidente simulado: 16h inclusive até 18h exclusive.
+HORA_ALERTA_INICIO = 16  # 16:00
+HORA_ALERTA_FIM = 18  # 18:00
+# `limite_alerta.atencao=80`, `critico=90` no MySQL atual; 85 gera ALERTA sem virar CRÍTICO.
+ALERTA_PCT = 85.0  # >= atencao e < critico
+PROCESSO_CULPADO = "monitore-culpado.exe"  # processo sintético responsável pelo consumo alto
+
+PROCESSOS_SIMULADOS = [  # nomes usados para preencher `PROCESSO`
+    "python.exe",  # Python da captura/simulação
+    "node.exe",  # API Node/Express
+    "mysqld.exe",  # MySQL
+    PROCESSO_CULPADO,  # processo que consome recursos na janela de alerta
+    "MonitOre.exe",  # aplicação industrial simulada
+    "java.exe",  # serviço auxiliar simulado
+    "nginx.exe",  # servidor web simulado
+    "redis-server.exe",  # cache simulado
+    "fluent-bit.exe",  # coleta/log simulado
+]  # fecha lista `PROCESSOS_SIMULADOS`
+
+
+def carregar_env() -> None:  # carrega ambiente local antes do fallback na pasta superior
+    """Carrega `.env.dev`/`.env` ao lado do script, depois na pasta superior."""
+    caminhos = [pasta / nome for pasta in (BASE_DIR, RAIZ) for nome in (".env.dev", ".env")]
+    for caminho in caminhos:
+        if not caminho.exists():  # ignora arquivo ausente
+            continue  # vai para o próximo nome
+        with caminho.open("r", encoding="utf-8-sig") as arquivo:  # aceita também BOM do Windows
+            for linha in arquivo:  # percorre linhas do `.env`
+                texto = linha.strip()  # remove espaços/BOM externos
+                if not texto or texto.startswith("#") or "=" not in texto:  # ignora vazios, comentários e sem `=`
+                    continue  # vai para a próxima linha
+                chave, valor = texto.split("=", 1)  # separa nome e valor na primeira `=`
+                os.environ.setdefault(  # não sobrescreve ambiente já definido
+                    chave.strip(),  # nome da variável
+                    valor.strip().strip('"').strip("'"),  # remove aspas externas
+                )  # encerra `setdefault`
+
+
+def criar_cliente_s3():  # cria cliente S3 com role IAM ou variáveis AWS locais; não grava credenciais
+    """Cria cliente S3 com role IAM ou variáveis AWS locais; não grava credenciais."""  # documenta a função
+    carregar_env()  # garante `.env.dev`/`.env`
+    parametros = {"region_name": os.getenv("AWS_REGION")}  # `AWS_REGION`
+    chave = os.getenv("AWS_ACCESS_KEY_ID")  # opcional local; produção usa role IAM
+    segredo = os.getenv("AWS_SECRET_ACCESS_KEY")  # opcional local; produção usa role IAM
+    token = os.getenv("AWS_SESSION_TOKEN")  # opcional para credenciais temporárias
+    if chave and segredo:  # só passa explicitamente se ambos existirem
+        parametros["aws_access_key_id"] = chave  # chave local
+        parametros["aws_secret_access_key"] = segredo  # segredo local
+        if token:  # credenciais temporárias
+            parametros["aws_session_token"] = token  # session token
+    return boto3.client("s3", **parametros)  # retorna cliente `boto3` S3
+
+
+def objeto_existe(cliente, bucket: str, chave: str) -> bool:  # `HeadObject` para `IfNoneMatch="*"`
+    """Retorna True se objeto já existe; 404/NoSuchKey/NotFound retorna False."""  # documenta a função
+    try:  # tenta `head_object`
+        cliente.head_object(Bucket=bucket, Key=chave)  # verifica existência
+        return True  # objeto existe
+    except ClientError as erro:  # erro AWS
+        resposta = erro.response or {}  # payload de erro
+        codigo = str(resposta.get("Error", {}).get("Code", ""))  # código AWS
+        status = int(resposta.get("ResponseMetadata", {}).get("HTTPStatusCode") or 0)  # status HTTP
+        if status == 404 or codigo in {"404", "NoSuchKey", "NotFound"}:  # não existe
+            return False  # pode enviar
+        raise  # 403/500 etc. não deve ser ignorado
+
+
+def chave_objeto_s3(camada: str, hostname: str, instante_utc: datetime, tipo: str, extensao: str = "csv") -> str:  # monta chave canônica S3
+    """Monta `{camada}/{hostname}/AAAA/MM/DD/{hostname}_AAAAMMDD-HHMMSS_{tipo}.{extensao}` em UTC."""  # documenta a função
+    camada = camada.strip().lower()  # `bronze`
+    hostname = hostname.strip()  # hostname do PC/torre
+    if not hostname or "/" in hostname or "\\" in hostname:  # evita chave S3 inválida
+        raise ValueError("hostname inválido para chave S3")  # impede `/` ou `\` no hostname
+    instante_utc = instante_utc.astimezone(timezone.utc)  # converte para UTC
+    return (  # retorna chave canônica igual a `captura.chave_objeto`
+        f"{camada}/{hostname}/{instante_utc:%Y/%m/%d}/"  # `camada/hostname/AAAA/MM/DD/`
+        f"{hostname}_{instante_utc:%Y%m%d-%H%M%S}_{tipo}.{extensao}"  # `AAAAMMDD-HHMMSS_tipo.ext`
+    )  # encerra `return`
+
+
+def enviar_para_bronze(cliente, bucket: str, caminho: Path, chave: str) -> bool:  # envia CSV local para `bronze/`
+    """Envia CSV `text/csv` com `IfNoneMatch='*'`, não sobrescrevendo objeto existente."""  # documenta a função
+    if not bucket:  # bucket obrigatório para S3
+        raise ValueError("configure S3_BUCKET ou use --bucket")  # mensagem clara
+    if objeto_existe(cliente, bucket, chave):  # já existe; não sobrescreve
+        print(f"objeto existente, CSV local mantido: s3://{bucket}/{chave}")  # log igual `captura.py`
+        return False  # não enviado
+    cliente.put_object(  # grava objeto no bucket
+        Bucket=bucket,  # `S3_BUCKET`
+        Key=chave,  # chave canônica
+        Body=caminho.read_bytes(),  # bytes do CSV `utf-8-sig`
+        ContentType="text/csv",  # MIME CSV
+        IfNoneMatch="*",  # não sobrescrever, como `captura.py`
+    )  # encerra `put_object`
+    print(f"enviado para bronze: s3://{bucket}/{chave}")  # log
+    return True  # enviado
+
+
+def configuracao_banco() -> dict:  # monta configuração `mysql.connector.connect` a partir de `DB_*` ou `MYSQL_*`
+    """Monta configuração `mysql.connector.connect` a partir de `DB_*` ou `MYSQL_*`."""  # documenta a função
+    carregar_env()  # garante `.env.dev`/`.env` carregados antes de ler variáveis
+    host = os.getenv("DB_HOST") or os.getenv("MYSQL_HOST")  # host MySQL
+    user = os.getenv("DB_USER") or os.getenv("MYSQL_USER")  # usuário MySQL
+    password = os.getenv("DB_PASSWORD") or os.getenv("MYSQL_PASSWORD") or ""  # senha; vazia se usuário sem senha
+    database = os.getenv("DB_DATABASE") or os.getenv("MYSQL_DATABASE") or "monitore"  # banco; padrão `monitore`
+    port = int(os.getenv("DB_PORT") or os.getenv("MYSQL_PORT") or "3306")  # porta; padrão `3306`
+    if not host:  # valida host obrigatório
+        raise ValueError("configure DB_HOST ou MYSQL_HOST")  # impede conexão sem host
+    if not user:  # valida usuário obrigatório
+        raise ValueError("configure DB_USER ou MYSQL_USER")  # impede conexão sem usuário
+    if not database:  # valida banco obrigatório
+        raise ValueError("configure DB_DATABASE ou MYSQL_DATABASE")  # impede conexão sem banco
+    return {  # retorna kwargs para `mysql.connector.connect`
+        "host": host,  # host MySQL
+        "port": port,  # porta MySQL
+        "user": user,  # usuário MySQL
+        "password": password,  # senha MySQL
+        "database": database,  # schema `monitore`
+    }  # encerra dicionário
+
+
+def nome_seguro(texto: str, fallback: str) -> str:  # sanitiza texto para nome de arquivo/pasta
+    """Sanitiza texto para nome de arquivo/pasta."""  # documenta a função
+    limpo = re.sub(r"[^A-Za-z0-9_.-]+", "_", (texto or "").strip()).strip("._-")  # substitui caracteres inseguros
+    return limpo or fallback  # retorna `fallback` se ficar vazio
+
+
+def limitar(valor: float, minimo: float = 0.0, maximo: float = 100.0) -> float:  # limita percentual entre min/max
+    """Limita percentual entre min/max."""  # documenta a função
+    return round(max(minimo, min(maximo, valor)), 2)  # arredonda 2 casas e clampa
+
+
+def consultar_torres(conexao) -> list[dict]:  # busca TODAS as torres, inclusive sem PC_Industrial
+    """Busca todas as torres no MySQL, com LEFT JOIN em `PC_Industrial`."""  # documenta a função
+    cursor = conexao.cursor(dictionary=True)  # retorna linhas como dicionários
+    try:  # garante fechamento do cursor
+        cursor.execute(  # executa SQL
+            """
+            SELECT
+                t.id_torre,                    -- id da torre
+                t.nome AS nome_torre,          -- nome da torre
+                t.codigo,                      -- código da torre
+                t.monitoramento_ativo,         -- não filtra; todas as torres entram
+                p.id_pc_industrial,            -- id do PC, se existir
+                p.hostname,                    -- hostname do PC, se existir
+                p.nome AS nome_pc,             -- nome do PC, se existir
+                p.status_operacional,          -- status do PC, se existir
+                p.uuid                         -- UUID do PC, se existir
+            FROM torre t
+            LEFT JOIN PC_Industrial p
+                ON p.fk_torre = t.id_torre
+            ORDER BY t.id_torre
+            """  # SQL multi-linha; comentários SQL ok porque não há interpolação
+        )  # encerra `execute`
+        return list(cursor.fetchall() or [])  # retorna todas as torres; lista vazia se banco sem torres
+    finally:  # sempre executa
+        cursor.close()  # fecha cursor
+
+
+def identificador_torre(torre: dict) -> str:  # escolhe `PC_INDUSTRIAL` igual ao hostname real ou sintético
+    """Escolhe `PC_INDUSTRIAL`: hostname real; se não houver PC, sintético por torre."""  # documenta a função
+    id_torre = int(torre.get("id_torre") or 0)  # id numérico da torre
+    hostname = str(torre.get("hostname") or "").strip()  # hostname de `PC_Industrial`
+    codigo = str(torre.get("codigo") or "").strip()  # código da torre
+    nome = str(torre.get("nome_torre") or "").strip()  # nome da torre
+    return hostname or codigo or nome or f"torre_{id_torre}"  # prioriza hostname real; sintético só sem PC
+
+
+def valores_oscilantes(torre: dict, captura_index: int, rodada: int, rng: random.Random, instante_rodada: datetime) -> dict:  # calcula hardware oscilante
+    """Calcula CPU/RAM/Disco/RAM_TOTAL_MB; entre 16h e 18h alguns componentes entram em ALERTA."""  # documenta a função
+    id_torre = int(torre.get("id_torre") or 0)  # id da torre influencia fase/base
+    fase = (captura_index * math.pi / 6.0) + (rodada - 1) * 0.19 + id_torre * 0.61803398875  # fase única
+    base_cpu = 45.0 + (id_torre % 4) * 5.0  # CPU base varia por torre
+    base_ram = 55.0 + (id_torre % 3) * 4.0  # RAM base varia por torre
+    base_disco = 35.0 + (id_torre % 5) * 4.0  # disco base varia por torre
+    ruído_cpu = rng.uniform(-2.5, 2.5)  # ruído determinístico de CPU
+    ruído_ram = rng.uniform(-2.0, 2.0)  # ruído determinístico de RAM
+    ruído_disco = rng.uniform(-1.5, 1.5)  # ruído determinístico de disco
+    cpu = limitar(base_cpu + 18.0 * math.sin(fase) + 7.0 * math.cos(fase * 0.37) + ruído_cpu)  # CPU oscilante
+    ram_pct = limitar(base_ram + 9.0 * math.cos(fase * 0.8) + 5.0 * math.sin(fase * 0.23) + ruído_ram)  # RAM oscilante
+    disco = limitar(base_disco + 7.0 * math.sin(fase * 0.5 + 1.0) + 3.0 * math.cos(fase * 0.11) + ruído_disco)  # disco oscilante
+    ram_total_mb_base = 16384.0 * (1.0 + (id_torre % 3) * 0.25)  # total de RAM sintético
+    ram_total_mb = round(ram_total_mb_base * (1.0 + 0.005 * math.sin(fase)), 2)  # leve variação no total
+
+    # Janela 16h–18h: incidente simulado. `ALERTA_PCT=85` -> ALERTA com atencao=80/critico=90.
+    janela_alerta = HORA_ALERTA_INICIO <= instante_rodada.hour < HORA_ALERTA_FIM  # 16h inclusive, 18h exclusive
+    componentes_alerta = set()  # componentes em ALERTA nesta rodada
+    if janela_alerta:  # só dentro da janela
+        # alguns componentes, variando por torre e por rodada; não é sempre só CPU.
+        pares = [("CPU", cpu), ("RAM", ram_pct), ("DISCO", disco)]  # `DISCO` no CSV; app reconhece Disco
+        pares.sort(key=lambda item: (-item[1], item[0]))  # pior componente primeiro
+        limite_alerta_componentes = 1 + ((id_torre + rodada + captura_index) % len(pares))  # 1..3 componentes
+        for nome, _valor in pares[:limite_alerta_componentes]:  # seleciona os piores
+            componentes_alerta.add(nome)  # marca para forçar `ALERTA_PCT`
+        if "CPU" in componentes_alerta:
+            cpu = max(cpu, ALERTA_PCT)  # CPU em ALERTA, sem passar para CRÍTICO
+        if "RAM" in componentes_alerta:
+            ram_pct = max(ram_pct, ALERTA_PCT)  # RAM em ALERTA, sem passar para CRÍTICO
+        if "DISCO" in componentes_alerta:
+            disco = max(disco, ALERTA_PCT)  # Disco em ALERTA, sem passar para CRÍTICO
+
+    return {  # retorna métricas para montar linha hardware
+        "CPU_TOTAL_PCT": cpu,  # CPU total
+        "RAM_TOTAL_PCT": ram_pct,  # RAM total percentual
+        "RAM_TOTAL_MB": ram_total_mb,  # RAM total MB
+        "DISCO_TOTAL_PCT": disco,  # disco total percentual
+        "componentes_alerta": sorted(componentes_alerta),  # componentes em ALERTA
+        "janela_alerta": janela_alerta,  # 16h-18h
+        "processo_culpado": PROCESSO_CULPADO if janela_alerta else "",  # processo responsável
+        "fase": fase,  # fase interna para processos
+        "id_torre": id_torre,  # id interno para seed
+        "ram_total_mb": ram_total_mb,  # RAM total para `PROC_RAM_MB`
+    }  # encerra dicionário
+
+
+def gerar_processos(  # gera linhas `CABECALHO_PROCESSOS`
+    *,  # keyword-only
+    rodada: int,  # número da rodada
+    identificador_pc: str,  # hostname/identificador
+    data: str,  # data `DD/MM/AAAA`
+    hora: str,  # hora `HH:MM:SS`
+    metricas: dict,  # métricas oscilantes
+    qtd_processos: int,  # quantidade de processos
+    processadores_virtuais: int,  # CPUs lógicas para `PROC_CPU_GLOBAL_PCT`
+    rng: random.Random,  # RNG determinístico
+) -> list[list]:  # retorna lista de linhas para `csv.writer.writerows`
+    """Gera linhas de `CABECALHO_PROCESSOS` com CPU/RAM oscilante por processo."""  # documenta a função
+    linhas: list[list] = []  # acumula linhas
+    fase = metricas["fase"]  # fase da captura
+    id_torre = int(metricas["id_torre"])  # id da torre
+    ram_total_mb = float(metricas["ram_total_mb"])  # RAM total sintética
+    janela_alerta = bool(metricas.get("janela_alerta"))  # 16h-18h
+    processo_culpado = str(metricas.get("processo_culpado") or PROCESSO_CULPADO)  # nome do culpado
+    for indice in range(qtd_processos):  # uma linha por processo simulado
+        culpado_esta_linha = janela_alerta and indice == 0  # primeira linha é o processo culpado
+        if culpado_esta_linha:  # 16h-18h: processo sintético `monitore-culpado.exe`
+            nome_processo = processo_culpado  # nome claro para investigação
+        else:
+            nome_processo = PROCESSOS_SIMULADOS[(indice + rodada + id_torre) % len(PROCESSOS_SIMULADOS)]  # cicla nomes
+        pid = 1000 + id_torre * 100 + indice + rodada  # PID sintético estável dentro da captura
+        proc_cpu_absoluta = limitar(  # CPU absoluta do processo
+            8.0 + 10.0 * math.sin(fase + indice * 0.8) + 4.0 * math.cos(fase * 0.5 + indice) + rng.uniform(-1.5, 1.5),  # oscilante
+            0.0,  # mínimo
+            100.0,  # máximo
+        )  # encerra `limitar`
+        proc_ram_pct = limitar(1.0 + 3.0 * math.cos(fase + indice * 0.6) + 1.5 * math.sin(fase * 0.4 + indice) + rng.uniform(-0.4, 0.4), 0.0, 100.0)  # RAM % oscilante
+        if culpado_esta_linha:  # processo responsável consome muitos recursos
+            proc_cpu_absoluta = max(proc_cpu_absoluta, 95.0)  # CPU absoluta alta; `PROC_CPU_GLOBAL` = / CPUs lógicas
+            proc_ram_pct = max(proc_ram_pct, ALERTA_PCT)  # RAM do processo >= 85
+        proc_cpu_global = round(proc_cpu_absoluta / max(1, processadores_virtuais), 2)  # CPU global = absoluta / CPUs lógicas
+        proc_ram_mb = round(ram_total_mb * proc_ram_pct / 100.0, 2)  # RAM MB = total * pct
+        linhas.append([  # adiciona linha com `CABECALHO_PROCESSOS`
+            rodada,  # `RODADA`
+            identificador_pc,  # `PC_INDUSTRIAL`
+            data,  # `DATA`
+            hora,  # `HORA`
+            pid,  # `PID`
+            nome_processo,  # `PROCESSO`
+            proc_cpu_absoluta,  # `PROC_CPU_ABSOLUTA_PCT`
+            proc_cpu_global,  # `PROC_CPU_GLOBAL_PCT`
+            proc_ram_pct,  # `PROC_RAM_PCT`
+            proc_ram_mb,  # `PROC_RAM_MB`
+        ])  # encerra `append`
+    return linhas  # retorna linhas simuladas
+
+
+def escrever_csv(caminho: Path, cabecalho: list[str], linhas: list[list]) -> None:  # escreve CSV no mesmo padrão de `captura.py`
+    """Escreve CSV `utf-8-sig`, `;`, com cabeçalho."""  # documenta a função
+    caminho.parent.mkdir(parents=True, exist_ok=True)  # cria pasta destino
+    with caminho.open("w", newline="", encoding="utf-8-sig") as arquivo:  # abre/fecha arquivo; `utf-8-sig` como `captura.py`
+        escritor = csv.writer(arquivo, delimiter=";")  # delimitador `;`
+        escritor.writerow(cabecalho)  # escreve cabeçalho exato
+        escritor.writerows(linhas)  # escreve todas as linhas
+
+
+def instantes_capturas(dias: int, agora: datetime, capturas_por_dia: int | None = None):
+    """Distribui capturas por hora, com frequência de 5 minutos nos últimos 5 dias.
+
+    Uma quantidade explícita de capturas por dia substitui o calendário misto.
+    """
+    inicio_dia = (agora - timedelta(days=dias - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    for dia_offset in range(dias):
+        if capturas_por_dia == 1:
+            yield agora - timedelta(days=dias - 1 - dia_offset)
+            continue
+        quantidade = capturas_por_dia
+        if quantidade is None:
+            quantidade = (CAPTURAS_POR_DIA_RECENTE
+                          if dia_offset >= dias - DIAS_CAPTURA_RECENTE
+                          else CAPTURAS_POR_DIA_HISTORICO)
+        dia_base = inicio_dia + timedelta(days=dia_offset)
+        for captura_no_dia in range(quantidade):
+            yield dia_base + timedelta(seconds=int(captura_no_dia * 86400 / quantidade))
+
+
+def gerar_para_torre(  # gera arquivos de uma torre
+    *,  # keyword-only
+    torre: dict,  # dicionário vindo de `consultar_torres`
+    pasta_saida: Path,  # pasta `dados_simulados`
+    dias: int,  # últimos N dias; padrão 30
+    capturas_por_dia: int | None,  # None usa frequência mista; inteiro substitui
+    rodadas_por_captura: int,  # rodadas por CSV; `RODADA` 1..N
+    sem_processos: bool,  # se True não gera `CAPTURA_PROCESSOS`
+    agora: datetime,  # instante final local
+    processadores_virtuais: int,  # CPUs lógicas
+    enviar_s3: bool,  # se True envia CSVs para `bronze/`
+    cliente_s3,  # cliente `boto3` S3 ou None
+    bucket: str | None,  # `S3_BUCKET` ou `--bucket`
+) -> int:  # retorna quantidade de pares de arquivos gerados
+    """Gera `CAPTURA_HARDWARE` + `CAPTURA_PROCESSOS` dos últimos `dias` para uma torre."""  # documenta a função
+    id_torre = int(torre.get("id_torre") or 0)  # id da torre
+    identificador_pc = identificador_torre(torre)  # `PC_INDUSTRIAL`
+    hostname_seguro = nome_seguro(identificador_pc, f"torre_{id_torre}")  # nome seguro para arquivo
+    arquivos = 0  # contador de pares gerados
+    for captura_index, instante_captura in enumerate(instantes_capturas(dias, agora, capturas_por_dia)):
+        stamp = instante_captura.strftime("%d-%m-%Y_%H-%M-%S")  # mesmo formato local de `captura.py`
+        linhas_hardware: list[list] = []  # acumula `CABECALHO_HARDWARE`
+        linhas_processos: list[list] = []  # acumula `CABECALHO_PROCESSOS`
+        rng = random.Random((id_torre << 32) ^ captura_index ^ 0x5EED)  # seed determinística por torre/captura
+        for rodada in range(1, rodadas_por_captura + 1):  # `RODADA` como em `captura.py`
+            instante_rodada = instante_captura + timedelta(seconds=(rodada - 1) * INTERVALO_SEGUNDOS)  # `INTERVALO_SEGUNDOS=10` de `captura.py`
+            data = instante_rodada.strftime("%d/%m/%Y")  # `DATA` local `DD/MM/AAAA`
+            hora = instante_rodada.strftime("%H:%M:%S")  # `HORA` local `HH:MM:SS`
+            metricas = valores_oscilantes(torre, captura_index, rodada, rng, instante_rodada)  # calcula CPU/RAM/Disco + ALERTA 16h-18h
+            qtd_processos = 5 + ((captura_index + id_torre + rodada) % 6)  # 5..10 processos por rodada
+            linhas_processos_rodada = gerar_processos(  # gera `CAPTURA_PROCESSOS` da rodada
+                rodada=rodada,  # `RODADA`
+                identificador_pc=identificador_pc,  # `PC_INDUSTRIAL`
+                data=data,  # `DATA`
+                hora=hora,  # `HORA`
+                metricas=metricas,  # fase/base
+                qtd_processos=qtd_processos,  # quantidade
+                processadores_virtuais=processadores_virtuais,  # CPUs lógicas
+                rng=rng,  # mesmo RNG determinístico
+            )  # encerra `gerar_processos`
+            linhas_hardware.append([  # adiciona linha `CABECALHO_HARDWARE`
+                rodada,  # `RODADA`
+                identificador_pc,  # `PC_INDUSTRIAL`
+                data,  # `DATA`
+                hora,  # `HORA`
+                metricas["CPU_TOTAL_PCT"],  # `CPU_TOTAL_PCT`
+                metricas["RAM_TOTAL_PCT"],  # `RAM_TOTAL_PCT`
+                metricas["RAM_TOTAL_MB"],  # `RAM_TOTAL_MB`
+                metricas["DISCO_TOTAL_PCT"],  # `DISCO_TOTAL_PCT`
+                len(linhas_processos_rodada),  # `QTD_PROCESSOS` = número de linhas processos
+            ])  # encerra `append`
+            linhas_processos.extend(linhas_processos_rodada)  # acumula processos da rodada
+        nome_base = f"{hostname_seguro}_{stamp}"  # mesmo padrão `..._CAPTURA_*`, com prefixo por torre
+        arquivo_hardware = pasta_saida / f"{nome_base}_CAPTURA_HARDWARE.csv"  # CSV local hardware
+        arquivo_processos = pasta_saida / f"{nome_base}_CAPTURA_PROCESSOS.csv"  # CSV local processos
+        escrever_csv(arquivo_hardware, CABECALHO_HARDWARE, linhas_hardware)  # grava hardware
+        if not sem_processos:  # por padrão grava processos como `captura.py`
+            escrever_csv(arquivo_processos, CABECALHO_PROCESSOS, linhas_processos)  # grava processos
+        if enviar_s3:  # envia também para `bronze/`, como `captura.enviar_para_bronze`
+            instante_utc = instante_captura.astimezone(timezone.utc)  # chave S3 em UTC, igual `captura.py`
+            if not sem_processos and arquivo_processos.exists():  # `captura.py` envia processos primeiro
+                chave_processos = chave_objeto_s3("bronze", identificador_pc, instante_utc, "processos")  # `..._processos.csv`
+                enviar_para_bronze(cliente_s3, bucket, arquivo_processos, chave_processos)  # `text/csv`, `IfNoneMatch=*`
+            chave_hardware = chave_objeto_s3("bronze", identificador_pc, instante_utc, "hardware")  # `..._hardware.csv`
+            enviar_para_bronze(cliente_s3, bucket, arquivo_hardware, chave_hardware)  # `text/csv`, `IfNoneMatch=*`
+        arquivos += 1  # conta par de arquivos
+    return arquivos  # retorna total gerado para torre
+
+
+def main(argv: list[str] | None = None) -> int:  # ponto de entrada CLI
+    """CLI: `python captura_simulada_torres.py [--dias 30] [--pasta-saida dados_simulados]`."""  # documenta a função
+    parser = argparse.ArgumentParser(description="Simula capturas dos últimos N dias para todas as torres do MySQL")  # cria parser
+    parser.add_argument("--dias", type=int, default=30, help="quantidade de dias; padrão 30")  # `--dias`
+    parser.add_argument("--capturas-por-dia", type=int, default=None, help="substitui a frequência mista por uma quantidade fixa diária; padrão: por hora, e a cada 5 min nos últimos 5 dias")
+    parser.add_argument("--rodadas-por-captura", type=int, default=TOTAL_REGISTROS_LIMITE, help="linhas RODADA por CSV; padrão 50 como captura.py")  # `--rodadas-por-captura`
+    parser.add_argument("--pasta-saida", type=Path, default=DESTINO_PADRAO, help="pasta de saída; padrão dados_simulados na raiz")  # `--pasta-saida`
+    parser.add_argument("--sem-processos", action="store_true", help="não gera arquivos _CAPTURA_PROCESSOS.csv")  # `--sem-processos`
+    parser.add_argument("--bucket", default=None, help="bucket S3; padrão S3_BUCKET")  # `--bucket`
+    parser.add_argument("--sem-s3", action="store_true", help="não envia CSVs para o S3; só mantém arquivos locais")  # `--sem-s3`
+    args = parser.parse_args(argv)  # parse args
+    if args.dias < 1:  # valida dias
+        raise ValueError("--dias deve ser >= 1")  # impede intervalo vazio
+    if args.capturas_por_dia is not None and args.capturas_por_dia < 1:  # valida capturas/dia
+        raise ValueError("--capturas-por-dia deve ser >= 1")  # impede divisão por zero
+    if args.rodadas_por_captura < 1:  # valida rodadas
+        raise ValueError("--rodadas-por-captura deve ser >= 1")  # impede CSV só com cabeçalho
+    pasta_saida = args.pasta_saida.expanduser().resolve()  # pasta absoluta
+    pasta_saida.mkdir(parents=True, exist_ok=True)  # cria `dados_simulados`
+    config = configuracao_banco()  # configuração MySQL
+    conexao = mysql.connector.connect(**config)  # conecta
+    try:  # garante fechamento
+        torres = consultar_torres(conexao)  # todas as torres
+    finally:  # sempre executa
+        conexao.close()  # fecha conexão
+    if not torres:  # sem torres
+        print("nenhuma torre encontrada em `torre`")  # aviso
+        return 0  # não gera arquivos
+    agora = datetime.now().astimezone()  # instante final local com timezone
+    processadores_virtuais = os.cpu_count() or 1  # `PROC_CPU_GLOBAL_PCT`; padrão 1
+    enviar_s3 = not args.sem_s3  # por padrão envia para `bronze/`; `--sem-s3` só local
+    bucket = args.bucket or os.getenv("S3_BUCKET")  # `S3_BUCKET` ou `--bucket`
+    if enviar_s3 and not bucket:  # valida bucket quando vai enviar
+        raise ValueError("configure S3_BUCKET ou use --bucket; ou rode com --sem-s3")  # não envia para bucket vazio
+    cliente_s3 = criar_cliente_s3() if enviar_s3 else None  # cliente S3 só quando necessário
+    total_arquivos = 0  # total de pares hardware+processos
+    for torre in torres:  # percorre todas as torres
+        gerados = gerar_para_torre(  # gera para torre
+            torre=torre,  # torre
+            pasta_saida=pasta_saida,  # pasta `dados_simulados`
+            dias=args.dias,  # 30 dias
+            capturas_por_dia=args.capturas_por_dia,  # None: histórico por hora e últimos 5 dias a cada 5 min
+            rodadas_por_captura=args.rodadas_por_captura,  # default TOTAL_REGISTROS_LIMITE=50
+            sem_processos=args.sem_processos,  # default False
+            agora=agora,  # mesmo `agora` para todas
+            processadores_virtuais=processadores_virtuais,  # CPUs lógicas
+            enviar_s3=enviar_s3,  # `--sem-s3` só local
+            cliente_s3=cliente_s3,  # `boto3` S3
+            bucket=bucket,  # `S3_BUCKET`/`--bucket`
+        )  # encerra `gerar_para_torre`
+        total_arquivos += gerados  # acumula
+        print(f"torre {torre.get('id_torre')} · {identificador_torre(torre)} · {gerados} captura(s)")  # log por torre
+    destino_s3 = f"s3://{bucket}/bronze" if enviar_s3 else "s3=desativado"  # resumo sem expor credenciais
+    print(f"torres={len(torres)} · pares={total_arquivos} · pasta={pasta_saida} · {destino_s3}")  # resumo final
+    return 0  # sucesso
+
+
+if __name__ == "__main__":  # executa só quando chamado diretamente
+    raise SystemExit(main())  # propaga código de saída
