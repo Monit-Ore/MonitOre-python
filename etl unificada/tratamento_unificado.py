@@ -22,6 +22,7 @@ Modos de execucao:
 - Evento S3 (lambda_handler): recalcula todas as dashboards usando a silver.
 - torre_handler: processa somente um objeto, para a dashboard de Jeff.
 - Lote (main/executar): le toda a silver local ou do S3 e grava todas as saidas.
+- Local com --bucket: le prata/ no S3 e publica os JSONs em gold/.
 """
 
 import argparse
@@ -2516,15 +2517,16 @@ def gravar_saidas_isaac(hardware, processos, cliente=None, bucket=None):
 # Orquestracao em lote (todas as dashboards)
 # ---------------------------------------------------------------------------
 
-def listar_arquivos_silver(origem="local", cliente=None, bucket=None, pasta=None):
+def listar_arquivos_silver(origem="local", cliente=None, bucket=None, pasta=None, prefixo=None):
     """Devolve [(nome, texto)] de todos os CSVs da silver."""
     arquivos = []
     if origem == "s3":
         if cliente is None or not bucket:
             raise ValueError("cliente S3 e bucket sao obrigatorios no modo S3.")
-        print(f"[S3] Listando CSVs em s3://{bucket}/silver/", flush=True)
-        for chave in sorted(listar_objetos(cliente, bucket, "silver/")):
-            if not chave.endswith(".csv"):
+        prefixo = prefixo or "silver/"
+        print(f"[S3] Listando CSVs em s3://{bucket}/{prefixo}", flush=True)
+        for chave in sorted(listar_objetos(cliente, bucket, prefixo)):
+            if not chave.lower().endswith(("_hardware.csv", "_processos.csv")):
                 continue
             print(f"[S3] Lendo {chave}", flush=True)
             arquivos.append((
@@ -2643,6 +2645,7 @@ def executar(
     pasta_silver=None,
     pasta_gold=None,
     pasta_ouro=None,
+    prefixo_silver=None,
 ):
     """Executa todas as saidas em uma unica passada."""
     global PASTA_SILVER, PASTA_GOLD, PASTA_OURO
@@ -2661,11 +2664,12 @@ def executar(
         referencia = referencia.astimezone(fuso_capturas()).replace(tzinfo=None)
     erros = {}
 
-    arquivos = listar_arquivos_silver(origem, cliente, bucket, PASTA_SILVER)
+    arquivos = listar_arquivos_silver(origem, cliente, bucket, PASTA_SILVER, prefixo_silver)
     hw_arquivos, proc_arquivos = separar_arquivos(arquivos)
     if not hw_arquivos and not proc_arquivos:
         raise FileNotFoundError(
-            f"Nenhum CSV de hardware/processos encontrado em {PASTA_SILVER}."
+            "Nenhum CSV de hardware/processos encontrado em "
+            f"{('s3://' + str(bucket) + '/' + (prefixo_silver or 'silver/')) if origem == 's3' else PASTA_SILVER}."
         )
 
     if sem_banco:
@@ -2786,7 +2790,7 @@ def lambda_handler(event, context, cliente=None):
     ]}
 
 
-def main():
+def main(argv=None):
     global PASTA_SILVER, PASTA_GOLD, PASTA_OURO
     carregar_env()
     CONFIG_BANCO.update(configurar_banco())
@@ -2798,12 +2802,14 @@ def main():
     )
     parser.add_argument(
         "--s3", action="store_true",
-        help="le a silver do S3 e grava as saidas no S3 (padrao: local)",
+        help="executa localmente lendo prata/ e gravando os JSONs no S3",
     )
     parser.add_argument(
-        "--bucket", default=os.getenv("S3_BUCKET"),
-        help="bucket S3 (padrao: S3_BUCKET)",
+        "--bucket", default=None,
+        help="bucket S3; ativa o lote S3 local (com --s3, aceita S3_BUCKET)",
     )
+    parser.add_argument("--prefixo-prata", default="prata/",
+                        help="prefixo dos CSVs no S3; padrao prata/; permite filtrar uma subpasta")
     parser.add_argument(
         "--sem-banco", action="store_true",
         help="nao consulta o MySQL; usa hostnames dos processos e limites vazios",
@@ -2815,7 +2821,18 @@ def main():
     parser.add_argument("--silver", default=None, help="pasta local da silver")
     parser.add_argument("--gold", default=None, help="pasta local da gold")
     parser.add_argument("--ouro", default=None, help="pasta local do panorama")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    usar_s3 = args.s3 or bool(args.bucket)
+    bucket = args.bucket or os.getenv("S3_BUCKET")
+    if usar_s3:
+        if not bucket:
+            parser.error("--s3 exige --bucket ou a variavel S3_BUCKET.")
+        if not args.prefixo_prata.startswith("prata/"):
+            parser.error("--prefixo-prata deve comecar com prata/")
+        if args.silver or args.gold or args.ouro:
+            parser.error("Pastas locais --silver, --gold e --ouro nao se aplicam ao modo S3")
+    elif args.prefixo_prata != "prata/":
+        parser.error("--prefixo-prata exige --bucket ou --s3")
 
     referencia = None
     if args.data_referencia:
@@ -2824,20 +2841,19 @@ def main():
             referencia = referencia.replace(hour=23, minute=59, second=59)
 
     cliente = None
-    if args.s3:
-        if not args.bucket:
-            parser.error("--s3 exige --bucket ou a variavel S3_BUCKET.")
+    if usar_s3:
         cliente = criar_cliente_s3()
 
     resultado = executar(
-        origem="s3" if args.s3 else "local",
-        bucket=args.bucket,
+        origem="s3" if usar_s3 else "local",
+        bucket=bucket if usar_s3 else None,
         cliente=cliente,
         referencia=referencia,
         sem_banco=args.sem_banco,
         pasta_silver=args.silver,
         pasta_gold=args.gold,
         pasta_ouro=args.ouro,
+        prefixo_silver=args.prefixo_prata if usar_s3 else None,
     )
     print(json.dumps(resultado, ensure_ascii=False, indent=2))
 

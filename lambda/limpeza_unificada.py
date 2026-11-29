@@ -1,6 +1,6 @@
 """Limpeza da captura unificada para o tratamento unificado, local ou Lambda.
 
-Na Lambda, le bronze/ e grava em prata/ no mesmo bucket.
+Com --bucket ou na Lambda, le bronze/ e grava em prata/ no mesmo bucket.
 Preserva os cabecalhos e o historico de hardware/processos que alimentam
 Jeff, Amanda, Duda e Arthur. A limpeza valida medidas; os limites de alerta,
 classificacoes e previsoes sao responsabilidade do tratamento.
@@ -204,6 +204,50 @@ def processar(bucket, chave, cliente, versao=None):
     return resultado
 
 
+def processar_bucket(bucket, cliente, prefixo="bronze/", reprocessar=False):
+    """Executa no computador: lista a Bronze e publica a limpeza na Prata.
+
+    Processa um CSV por vez, sem apagar a origem. Por padrao, a presenca
+    da mesma chave na Prata basta para pular o arquivo; --reprocessar
+    deve ser usado se a origem mudou ou se as regras de limpeza mudaram.
+    """
+    if not prefixo.startswith("bronze/"):
+        raise ValueError("O prefixo de entrada deve comecar com bronze/")
+    paginador = cliente.get_paginator("list_objects_v2")
+    existentes = set()
+    if not reprocessar:
+        prefixo_prata = "prata/" + prefixo.split("/", 1)[1]
+        for pagina in paginador.paginate(Bucket=bucket, Prefix=prefixo_prata):
+            existentes.update(objeto["Key"] for objeto in pagina.get("Contents", []))
+
+    resumo = {"bucket": bucket, "prefixo": prefixo, "encontrados": 0,
+              "processados": 0, "ja_existentes": 0, "ignorados": 0,
+              "entradas": 0, "validas": 0, "invalidas": 0,
+              "duplicadas": 0, "falhas": []}
+    for pagina in paginador.paginate(Bucket=bucket, Prefix=prefixo):
+        for objeto in pagina.get("Contents", []):
+            chave = objeto["Key"]
+            if tipo_da_chave(chave) is None:
+                resumo["ignorados"] += 1
+                continue
+            resumo["encontrados"] += 1
+            destino = "prata/" + chave.split("/", 1)[1]
+            if destino in existentes:
+                resumo["ja_existentes"] += 1
+                LOGGER.info("Ja existe na Prata: %s", destino)
+                continue
+            try:
+                resultado = processar(bucket, chave, cliente)
+            except Exception as erro:
+                resumo["falhas"].append({"origem": chave, "erro": str(erro)})
+                LOGGER.error("Falha em %s: %s", chave, erro)
+                continue
+            resumo["processados"] += 1
+            for campo in ("entradas", "validas", "invalidas", "duplicadas"):
+                resumo[campo] += resultado[campo]
+    return resumo
+
+
 def lambda_handler(event, context, cliente=None):
     """Recebe ObjectCreated do S3; erros propagam para permitir nova tentativa."""
     processados, ignorados = [], 0
@@ -226,13 +270,34 @@ def lambda_handler(event, context, cliente=None):
     return {"statusCode": 200, "processados": processados, "ignorados": ignorados}
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Limpeza unificada: captura -> Silver")
-    parser.add_argument("--entrada", required=True, help="Pasta dos CSVs de captura/Bronze")
-    parser.add_argument("--saida", required=True, help="Pasta Silver para o tratamento unificado")
-    args = parser.parse_args()
+    parser.add_argument("--bucket", help="Executa localmente: le bronze/ e grava prata/ neste bucket S3")
+    parser.add_argument("--prefixo", default="bronze/", help="Prefixo Bronze a processar; padrao bronze/")
+    parser.add_argument("--reprocessar", action="store_true", help="Regrava tambem os CSVs ja presentes na Prata")
+    parser.add_argument("--perfil", help="Perfil AWS local; padrao: credenciais padrao do boto3")
+    parser.add_argument("--regiao", help="Regiao AWS; padrao: configuracao local")
+    parser.add_argument("--entrada", help="Pasta dos CSVs de captura/Bronze (modo somente arquivos locais)")
+    parser.add_argument("--saida", help="Pasta Silver para o tratamento unificado (modo somente arquivos locais)")
+    args = parser.parse_args(argv)
+    if args.bucket:
+        if args.entrada or args.saida:
+            parser.error("Use --bucket ou --entrada e --saida, sem misturar os modos")
+        if not args.prefixo.startswith("bronze/"):
+            parser.error("--prefixo deve comecar com bronze/")
+        import boto3
+        logging.basicConfig(level=logging.INFO, format="%(message)s")
+        sessao = boto3.Session(profile_name=args.perfil, region_name=args.regiao)
+        resumo = processar_bucket(args.bucket, sessao.client("s3"), args.prefixo, args.reprocessar)
+        print(json.dumps(resumo, ensure_ascii=False, indent=2))
+        return 1 if resumo["falhas"] else 0
+    if not args.entrada or not args.saida:
+        parser.error("Informe --bucket NOME ou --entrada PASTA --saida PASTA")
+    if args.perfil or args.regiao or args.reprocessar or args.prefixo != "bronze/":
+        parser.error("--perfil, --regiao, --prefixo e --reprocessar exigem --bucket")
     print(json.dumps(processar_pasta(args.entrada, args.saida), ensure_ascii=False, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

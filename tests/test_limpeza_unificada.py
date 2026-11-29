@@ -3,7 +3,9 @@ import importlib.util
 import io
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from urllib.parse import quote_plus
 
 CAMINHO = Path(__file__).resolve().parents[1] / "lambda" / "limpeza_unificada.py"
@@ -41,6 +43,25 @@ class S3Memoria:
         self.gravados[args["Key"]] = args["Body"]
 
 
+class S3Lote(S3Memoria):
+    def __init__(self, dados):
+        super().__init__(dados)
+        self.listagens = []
+
+    def get_paginator(self, nome):
+        if nome != "list_objects_v2":
+            raise AssertionError(nome)
+        return self
+
+    def paginate(self, **args):
+        self.listagens.append(args)
+        chaves = sorted(chave for chave in self.dados if chave.startswith(args["Prefix"]))
+        if not chaves:
+            yield {}
+        for indice in range(0, len(chaves), 2):
+            yield {"Contents": [{"Key": chave} for chave in chaves[indice:indice + 2]]}
+
+
 def evento(chave):
     return {"Records": [{
         "eventSource": "aws:s3", "eventName": "ObjectCreated:Put",
@@ -49,6 +70,65 @@ def evento(chave):
 
 
 class TestLimpeza(unittest.TestCase):
+    def test_lote_s3_paginacao_limpeza_e_retomada(self):
+        hw = csv_texto("hardware", [hardware(), hardware(), hardware(CPU_TOTAL_PCT="101")]).encode("utf-8-sig")
+        proc = csv_texto("processos", [["1", "PC", "28/11/2026", "12:00:00", "123", "app", "120", "30", "10", "819"]]).encode("utf-8-sig")
+        dados = {
+            "bronze/PC teste/01_hardware.csv": hw,
+            "bronze/PC teste/02_processos.csv": proc,
+            "bronze/PC teste/03_CAPTURA_HARDWARE.csv": hw,
+            "bronze/PC teste/04_hardware.csv": b"cabecalho invalido",
+            "bronze/PC teste/manifesto.json": b"{}",
+            "bronze/PC teste/": b"",
+            "bronze/OUTRO/01_hardware.csv": hw,
+            "prata/PC teste/03_CAPTURA_HARDWARE.csv": b"ja limpo",
+        }
+        cliente = S3Lote(dados)
+        with self.assertLogs(limpeza.LOGGER, level="INFO"):
+            resumo = limpeza.processar_bucket("teste", cliente, "bronze/PC teste/")
+        self.assertEqual(resumo["encontrados"], 4)
+        self.assertEqual(resumo["processados"], 2)
+        self.assertEqual(resumo["ja_existentes"], 1)
+        self.assertEqual(resumo["ignorados"], 2)
+        self.assertEqual(resumo["validas"], 2)
+        self.assertEqual(resumo["invalidas"], 1)
+        self.assertEqual(resumo["duplicadas"], 1)
+        self.assertEqual(resumo["falhas"][0]["origem"], "bronze/PC teste/04_hardware.csv")
+        self.assertEqual(set(cliente.gravados), {"prata/PC teste/01_hardware.csv", "prata/PC teste/02_processos.csv"})
+        self.assertTrue(all(c.startswith(b"\xef\xbb\xbf") for c in cliente.gravados.values()))
+        self.assertEqual(cliente.dados, dados)
+        self.assertEqual([c["Prefix"] for c in cliente.listagens], ["prata/PC teste/", "bronze/PC teste/"])
+        self.assertEqual(len(cliente.leituras), 3)
+
+    def test_lote_reprocessar_e_prefixo_vazio(self):
+        chave = "bronze/PC_hardware.csv"
+        destino = "prata/PC_hardware.csv"
+        cliente = S3Lote({chave: csv_texto("hardware", [hardware()]).encode(), destino: b"anterior"})
+        resumo = limpeza.processar_bucket("teste", cliente)
+        self.assertEqual(resumo["ja_existentes"], 1)
+        self.assertEqual(cliente.leituras, [])
+        resumo = limpeza.processar_bucket("teste", cliente, reprocessar=True)
+        self.assertEqual(resumo["processados"], 1)
+        self.assertIn(destino, cliente.gravados)
+        self.assertEqual(cliente.listagens[-1]["Prefix"], "bronze/")
+        vazio = limpeza.processar_bucket("teste", S3Lote({}))
+        self.assertEqual(vazio["encontrados"], 0)
+        self.assertEqual(vazio["falhas"], [])
+        with self.assertRaises(ValueError):
+            limpeza.processar_bucket("teste", cliente, "prata/")
+
+    def test_cli_s3_credenciais_e_codigo_de_falha(self):
+        cliente = S3Lote({"bronze/PC_hardware.csv": b"invalido"})
+        sessao = SimpleNamespace(client=lambda servico: cliente)
+        with patch.dict("sys.modules", {"boto3": SimpleNamespace(Session=lambda **kwargs: sessao)}), patch("builtins.print"), self.assertLogs(limpeza.LOGGER, level="ERROR"):
+            self.assertEqual(limpeza.main(["--bucket", "teste"]), 1)
+        with patch("sys.stderr", new_callable=io.StringIO):
+            for argumentos in (["--bucket", "teste", "--entrada", "capturas"],
+                               ["--bucket", "teste", "--prefixo", "prata/"], []):
+                with self.subTest(argumentos=argumentos), self.assertRaises(SystemExit) as erro:
+                    limpeza.main(argumentos)
+                self.assertEqual(erro.exception.code, 2)
+
     def test_validacao_duplicatas_e_ordenacao(self):
         linhas = [hardware(RODADA="2", HORA="13:00:00"), hardware(), hardware(),
                   hardware(CPU_TOTAL_PCT="101"), hardware(RAM_TOTAL_PCT="NaN"),

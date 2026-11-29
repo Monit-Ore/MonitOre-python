@@ -1,2 +1,0 @@
-# boto3 ja vem no runtime Python da AWS Lambda; nao empacotar.
-mysql-connector-python>=9.0
