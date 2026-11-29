@@ -8,6 +8,7 @@ arthur/tratamento-arthur.py:
 - dashboard de processos (Amanda): processos_atencao.json;
 - panorama operacional (Duda): PANORAMA_TORRES.json e
   PANORAMA_ANALISE_COMPONENTES.json;
+- dashboard preditiva (Isaac): {HOSTNAME}/ultimas-24h.json;
 - dashboard gerencial (Arthur): historico_hardware.json, resumo_hardware.json,
   status_pcs.json, status_torres.json, saude_mineradoras.json, alertas.json,
   alertas_diarios.json, processos_destaque.json, resumo_gerencial.json e
@@ -43,6 +44,7 @@ from urllib.parse import unquote_plus
 from zoneinfo import ZoneInfo
 
 import boto3
+from botocore.exceptions import ClientError
 import mysql.connector
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -2280,6 +2282,227 @@ def construir_saidas_gerenciais(
 
 
 # ---------------------------------------------------------------------------
+# ISAAC — Dashboard preditiva: ultimas-24h.json por hostname
+# Regras preservadas de etl_separada/isaac/etl_pipeline-isaac.py.
+# ---------------------------------------------------------------------------
+
+
+def isaac_num(valor, padrao=None):
+    if valor is None or str(valor).strip() == "":
+        return padrao
+    try:
+        return float(str(valor).strip().replace(",", "."))
+    except ValueError:
+        return padrao
+
+
+def isaac_para_iso_utc(data_br, hora, fuso):
+    """'31/10/2026' + '17:44:19' no fuso da torre -> '2026-10-31T20:44:19.000Z'"""
+    try:
+        d = datetime.strptime(f"{data_br} {hora}", "%d/%m/%Y %H:%M:%S").replace(tzinfo=ZoneInfo(fuso))
+    except ValueError:
+        return None
+    return d.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def isaac_parse_iso(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def isaac_pct_ok(v):
+    return v is not None and 0 <= v <= 100
+
+
+def isaac_metric_pct(v):
+    """Aceita percentual válido; retorna None para componente não configurado/ausente."""
+    return v if isaac_pct_ok(v) else None
+
+
+def isaac_hw_para_contrato(linha, fuso):
+    host = (linha.get("PC_INDUSTRIAL") or "").strip()
+    t = isaac_para_iso_utc(linha.get("DATA", ""), linha.get("HORA", ""), fuso)
+    cpu = isaac_metric_pct(isaac_num(linha.get("CPU_TOTAL_PCT")))
+    ram = isaac_metric_pct(isaac_num(linha.get("RAM_TOTAL_PCT")))
+    dsk = isaac_metric_pct(isaac_num(linha.get("DISCO_TOTAL_PCT")))
+    ram_mb = isaac_num(linha.get("RAM_TOTAL_MB"))
+    qtd = isaac_num(linha.get("QTD_PROCESSOS"))
+    if not host or not t:
+        return None
+    # mantém o registro se houver ao menos uma métrica configurada
+    if cpu is None and ram is None and dsk is None:
+        return None
+    reg = {
+        "hostname": host,
+        "dataHora": t,
+        "cpuTotalPct": cpu,
+        "ramTotalPct": ram,
+        "discoTotalPct": dsk,
+        "qtdProcessos": int(qtd) if qtd is not None else 0,
+    }
+    if ram_mb is not None and ram_mb >= 0:
+        reg["ramTotalMb"] = ram_mb
+    return reg
+
+
+def isaac_pr_para_contrato(linha, fuso):
+    host = (linha.get("PC_INDUSTRIAL") or "").strip()
+    t = isaac_para_iso_utc(linha.get("DATA", ""), linha.get("HORA", ""), fuso)
+    pid = isaac_num(linha.get("PID"))
+    nome = (linha.get("PROCESSO") or "").strip()
+    cpu_g = isaac_metric_pct(isaac_num(linha.get("PROC_CPU_GLOBAL_PCT")))
+    cpu_a = isaac_num(linha.get("PROC_CPU_ABSOLUTA_PCT"))
+    ram_pct = isaac_metric_pct(isaac_num(linha.get("PROC_RAM_PCT")))
+    ram_mb = isaac_num(linha.get("PROC_RAM_MB"))
+    if not host or not t or pid is None or not nome:
+        return None
+    # Windows: "System Idle Process" (PID 0) é o INVERSO do uso de CPU (~85% ocioso); não é consumo
+    if int(pid) == 0 or nome.lower() == "system idle process":
+        return None
+    # mantém o registro se houver ao menos uma métrica de processo
+    if cpu_g is None and ram_pct is None and ram_mb is None and cpu_a is None:
+        return None
+    reg = {
+        "hostname": host,
+        "dataHora": t,
+        "pid": int(pid),
+        "processo": nome,
+        "procCpuGlobalPct": cpu_g,
+        "procRamPct": ram_pct,
+        "procRamMb": ram_mb if ram_mb is not None and ram_mb >= 0 else 0.0,
+    }
+    if cpu_a is not None and cpu_a >= 0:
+        reg["procCpuAbsolutaPct"] = cpu_a
+    io = isaac_num(linha.get("PROC_DISCO_IO_MBS"))
+    if io is not None and io >= 0:
+        reg["procDiscoIoMbs"] = io
+    return reg
+
+
+def isaac_decimar_processos(registros, passo_min):
+    """Mantém a rodada mais recente e, para trás, uma rodada a cada ~passo_min minutos."""
+    if not registros or passo_min <= 0:
+        return registros
+    instantes = sorted({r["dataHora"] for r in registros}, reverse=True)
+    mantidos, ultimo = set(), None
+    for t in instantes:
+        dt = isaac_parse_iso(t)
+        if ultimo is None or (ultimo - dt).total_seconds() >= passo_min * 60 - 5:
+            mantidos.add(t)
+            ultimo = dt
+    return [r for r in registros if r["dataHora"] in mantidos]
+
+
+def isaac_mediana_intervalo(hw):
+    ts = [isaac_parse_iso(r["dataHora"]) for r in hw[-300:]]
+    deltas = [(b - a).total_seconds() for a, b in zip(ts, ts[1:]) if 0 < (b - a).total_seconds() < 3600]
+    return int(round(statistics.median(deltas))) if deltas else 10
+
+
+def isaac_montar_ouro(host, hw_novos, pr_novos, existente, cfg):
+    hw, pr = {}, {}
+    if existente:
+        for r in existente.get("hardware", []):
+            hw[r["dataHora"]] = r
+        for r in existente.get("processos", []):
+            pr[(r["dataHora"], r["pid"])] = r
+    for r in hw_novos:
+        hw[r["dataHora"]] = r
+    for r in pr_novos:
+        pr[(r["dataHora"], r["pid"])] = r
+
+    hw_l = sorted(hw.values(), key=lambda r: r["dataHora"])
+    if not hw_l:
+        return None
+    fim = isaac_parse_iso(hw_l[-1]["dataHora"])
+    corte_hw = (fim - timedelta(hours=cfg["horas_ouro"])).isoformat().replace("+00:00", "Z")
+    corte_pr = (fim - timedelta(hours=cfg["horas_processos"])).isoformat().replace("+00:00", "Z")
+    hw_l = [r for r in hw_l if isaac_parse_iso(r["dataHora"]) >= isaac_parse_iso(corte_hw)]
+    pr_l = [r for r in pr.values() if isaac_parse_iso(r["dataHora"]) >= isaac_parse_iso(corte_pr)]
+    pr_l = isaac_decimar_processos(pr_l, cfg["passo_processos_min"])
+    pr_l.sort(key=lambda r: (r["dataHora"], r["pid"]))
+
+    # "rodada" do captura.py reinicia a cada execução: renumeramos de forma contínua por instante
+    rodada_de = {t: i + 1 for i, t in enumerate(sorted({r["dataHora"] for r in hw_l} | {r["dataHora"] for r in pr_l}))}
+    for r in hw_l + pr_l:
+        r["rodada"] = rodada_de[r["dataHora"]]
+        r["hostname"] = host
+    hw_l = [{"rodada": r["rodada"], **{k: v for k, v in r.items() if k != "rodada"}} for r in hw_l]
+    pr_l = [{"rodada": r["rodada"], **{k: v for k, v in r.items() if k != "rodada"}} for r in pr_l]
+
+    return {
+        "schemaVersion": 1,
+        "origem": "EC2-ETL",
+        "geradoEm": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "hostname": host,
+        "intervaloSegundos": isaac_mediana_intervalo(hw_l),
+        "hardware": hw_l,
+        "processos": pr_l,
+    }
+
+
+# ---------------------------------------------------------------------------
+def configuracao_isaac():
+    """Mesmos padroes de janela e amostragem do pipeline separado do Isaac."""
+    config = {
+        "fuso": os.getenv("FUSO_CAPTURA") or os.getenv("MONITORE_FUSO_CAPTURAS") or "America/Sao_Paulo",
+        "horas_ouro": float(os.getenv("HORAS_OURO", "24")),
+        "horas_processos": float(os.getenv("HORAS_PROCESSOS_OURO", "6")),
+        "passo_processos_min": float(os.getenv("PASSO_PROCESSOS_MIN", "5")),
+    }
+    ZoneInfo(config["fuso"])
+    for campo in ("horas_ouro", "horas_processos", "passo_processos_min"):
+        if not math.isfinite(config[campo]) or config[campo] < 0:
+            raise ValueError(f"Configuracao do Isaac invalida: {campo}")
+    return config
+
+
+def ler_isaac_existente(hostname, cliente=None, bucket=None):
+    nome = f"{hostname}/ultimas-24h.json"
+    try:
+        if cliente is not None and bucket:
+            bruto = ler_objeto(cliente, bucket, f"gold/{nome}").decode("utf-8-sig")
+        else:
+            bruto = (Path(PASTA_GOLD) / nome).read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return None
+    except ClientError as erro:
+        if erro.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+            return None
+        raise
+    try:
+        return json.loads(bruto) if bruto else None
+    except json.JSONDecodeError:
+        print(f"JSON do Isaac invalido; sera recriado: {nome}")
+        return None
+
+
+def gravar_saidas_isaac(hardware, processos, cliente=None, bucket=None):
+    """Consolida a Silver com o JSON anterior, sem alterar as outras dashboards."""
+    config = configuracao_isaac()
+    por_host_hw, por_host_proc = defaultdict(list), defaultdict(list)
+    for registros, converter, grupos in (
+        (hardware, isaac_hw_para_contrato, por_host_hw),
+        (processos, isaac_pr_para_contrato, por_host_proc),
+    ):
+        for registro in registros:
+            item = converter(registro, config["fuso"])
+            if item:
+                host = item["hostname"].strip().upper()
+                if host in (".", "..") or "/" in host or "\\" in host:
+                    raise ValueError("Hostname invalido para saida do Isaac")
+                grupos[host].append(item)
+    gravados = []
+    for host in sorted(por_host_hw):
+        existente = ler_isaac_existente(host, cliente, bucket)
+        payload = isaac_montar_ouro(host, por_host_hw[host], por_host_proc[host], existente, config)
+        if payload:
+            nome = f"{host}/ultimas-24h.json"
+            gravar_saida_flat(nome, payload, cliente, bucket)
+            gravados.append(nome)
+    return gravados
+
+
+# ---------------------------------------------------------------------------
 # Orquestracao em lote (todas as dashboards)
 # ---------------------------------------------------------------------------
 
@@ -2497,6 +2720,14 @@ def executar(
         erros["gerencial"] = str(erro)
         print("ERRO na dashboard gerencial:", erro)
 
+    # 5) ISAAC: contrato preditivo por hostname em maiusculas, com historico UTC.
+    try:
+        saidas_isaac = gravar_saidas_isaac(hardware, processos, cliente, bucket)
+    except Exception as erro:  # noqa: BLE001
+        saidas_isaac = []
+        erros["isaac"] = str(erro)
+        print("ERRO na dashboard preditiva do Isaac:", erro)
+
     print(
         f"Lote concluido: {len(hw_arquivos)} hardware, "
         f"{len(proc_arquivos)} processos, {len(hardware)} leituras, "
@@ -2514,6 +2745,7 @@ def executar(
         "processos": len(processos),
         "arquivos_hardware": len(hw_arquivos),
         "arquivos_processos": len(proc_arquivos),
+        "isaac": saidas_isaac,
         "erros": erros,
     }
 

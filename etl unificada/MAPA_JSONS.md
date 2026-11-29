@@ -1,10 +1,51 @@
 # Mapa dos JSONs do tratamento unificado
 
-Originais consultados: `etl_separada/jeff/tratamento-jeff.py`, `etl_separada/amanda/tratamento-amanda.py`, `etl_separada/duda/tratamento-duda.py` e `etl_separada/arthur/tratamento-arthur.py`.
+Originais consultados: `etl_separada/jeff/tratamento-jeff.py`, `etl_separada/amanda/tratamento-amanda.py`, `etl_separada/duda/tratamento-duda.py`, `etl_separada/arthur/tratamento-arthur.py` e `etl_separada/isaac/etl_pipeline-isaac.py`.
 
 Os caminhos abaixo sao relativos a `gold/`. Os campos foram inventariados com dados de teste de 30 dias e comparados com os scripts separados. `[]` indica registros de uma lista. Listas vazias mantem a estrutura do contrato. Valores opcionais podem ser `null`.
 
-Sao 14 arquivos de nome fixo, mais os arquivos datados e `latest.json` por hostname do Jeff. Os dois caminhos de Jeff recebem o mesmo payload. O historico compartilhado preserva as colunas originais da Silver, acrescenta identificacao e classificacao; campos adicionais da captura tambem permanecem.
+Sao 14 arquivos de nome fixo, mais os arquivos datados e `latest.json` por hostname do Jeff e `ultimas-24h.json` por hostname do Isaac. Os dois caminhos de Jeff recebem o mesmo payload. O historico compartilhado preserva as colunas originais da Silver, acrescenta identificacao e classificacao; campos adicionais da captura tambem permanecem.
+
+## Isaac - dashboard preditiva
+
+### `{HOSTNAME}/ultimas-24h.json`
+
+O hostname do caminho e do conteudo fica em MAIUSCULAS, conforme o pipeline
+original. No unificado, o prefixo e `gold/` (local e S3). No pipeline separado
+do Isaac, o padrao era `ouro/`; ajuste o caminho configurado no consumidor.
+O `torre_handler` continua exclusivo do Jeff; use a execucao completa ou
+`lambda_handler`/`lote_handler` para incluir a saida do Isaac.
+
+- `$`: `schemaVersion`, `origem`, `geradoEm`, `hostname`, `intervaloSegundos`, `hardware`, `processos`.
+- `$.hardware[]`: `rodada`, `hostname`, `dataHora`, `cpuTotalPct`, `ramTotalPct`, `discoTotalPct`, `qtdProcessos`; `ramTotalMb` quando disponivel.
+- `$.processos[]`: `rodada`, `hostname`, `dataHora`, `pid`, `processo`, `procCpuGlobalPct`, `procRamPct`, `procRamMb`; `procCpuAbsolutaPct` e `procDiscoIoMbs` quando disponiveis.
+
+Regras preservadas do Isaac:
+
+- `schemaVersion=1` e `origem="EC2-ETL"`, como no contrato original.
+- Hardware: ultimas 24 horas. Processos: ultimas 6 horas, com amostragem de
+  aproximadamente 5 minutos, incluindo a rodada mais recente.
+- As janelas usam como referencia a ultima leitura de hardware, conforme o
+  original; nao significam necessariamente as ultimas horas do relogio atual.
+- Datas convertidas do fuso da captura para UTC (`Z`). Valores ausentes de
+  componentes desativados permanecem `null`.
+- Mescla com o JSON anterior; deduplica hardware por instante e processos por
+  instante/PID. Renumera as rodadas de forma continua pela ordem dos instantes.
+- Exclui PID 0 e `System Idle Process`, conforme a regra do Isaac.
+- A captura atual nao produz `PROC_DISCO_IO_MBS`. O JSON inclui `procDiscoIoMbs`
+  apenas se a coluna vier preenchida na Silver; nao inventa medicao de disco.
+
+Configuracoes opcionais: `HORAS_OURO` (24), `HORAS_PROCESSOS_OURO` (6),
+`PASSO_PROCESSOS_MIN` (5; zero desativa amostragem) e `FUSO_CAPTURA`
+(`America/Sao_Paulo`, ou `MONITORE_FUSO_CAPTURAS` como alternativa).
+
+Como agora ha merge com a Gold anterior, a role S3 tambem precisa permitir
+`s3:GetObject` em `gold/*/ultimas-24h.json`, alem da leitura da Silver e escrita
+na Gold. Somente arquivo inexistente e tratado como primeira execucao;
+erros de permissao ou conexao interrompem essa etapa para permitir repeticao.
+JSON sintaticamente corrompido e recriado, seguindo o original do Isaac.
+
+Verificacao: `python -m unittest discover -s tests -p test_tratamento_isaac.py -v`.
 
 ## Jeff - dashboard de torre
 

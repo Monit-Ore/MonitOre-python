@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from botocore.exceptions import ClientError
 
 RAIZ = Path(__file__).resolve().parents[1]
 
@@ -78,6 +79,8 @@ class S3Memoria:
         self.objetos = objetos or {}
 
     def get_object(self, **args):
+        if args["Key"] not in self.objetos:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         return {"Body": io.BytesIO(self.objetos[args["Key"]])}
 
     def put_object(self, **args):
@@ -152,6 +155,7 @@ class TestContratos(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporarios, \
              patch.object(arthur, "TemporaryFile", side_effect=lambda **kw: tempfile.TemporaryFile(mode="w+b", dir=temporarios)), \
              patch.object(arthur, "datetime", Relogio), \
+             patch.object(arthur, "registrar_tempo", return_value=AGORA.isoformat()), \
              patch.object(arthur, "fuso_capturas", return_value=FUSO), \
              patch.object(arthur, "configuracao_s3", return_value={"bucket": "teste"}), \
              patch.object(arthur, "cliente_s3", return_value=cliente), \
@@ -161,7 +165,8 @@ class TestContratos(unittest.TestCase):
             arthur.lambda_handler({}, None)
         hw, proc, top, _ = unificado.carregar_silver_completo(
             [("h_hardware.csv", texto_csv(self.hw))], [("p_processos.csv", texto_csv(self.proc))], self.mapa)
-        atual = unificado.construir_saidas_gerenciais(hw, top, self.mapa, self.lim, AGORA)
+        with patch.object(unificado, "registrar_tempo", return_value=AGORA.isoformat()):
+            atual = unificado.construir_saidas_gerenciais(hw, top, self.mapa, self.lim, AGORA)
         for nome, dados in atual.items():
             self.assertEqual(dados, json.loads(cliente.objetos[f"gold/{nome}"]), nome)
         historico = unificado.gerar_historico_processos_unificado(proc, self.lim)
@@ -186,6 +191,8 @@ class TestContratos(unittest.TestCase):
                          "alertas_diarios.json", "processos_destaque.json", "resumo_gerencial.json"} <= nomes)
         self.assertIn("PC1/latest.json", nomes)
         self.assertIn("PC2/latest.json", nomes)
+        self.assertIn("PC1/ultimas-24h.json", nomes)
+        self.assertIn("PC2/ultimas-24h.json", nomes)
 
     def test_erro_parcial_falha_invocacao(self):
         with patch.object(unificado, "listar_arquivos_silver", return_value=[("x_hardware.csv", texto_csv(self.hw))]), \

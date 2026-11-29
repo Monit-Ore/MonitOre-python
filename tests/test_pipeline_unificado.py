@@ -39,6 +39,7 @@ class TestPipeline(unittest.TestCase):
         self.assertTrue(ler("processos_atencao.json")["processos"])
         self.assertIn("kpis", ler("dashboard.json"))
         self.assertIn("torre", ler("PC1/latest.json"))
+        self.assertEqual(ler("PC1/ultimas-24h.json")["schemaVersion"], 1)
 
     def test_fluxo_local_com_csv_produzido_pela_captura(self):
         self.assertEqual(list(limpeza.COLUNAS["hardware"]), captura.CABECALHO_HARDWARE)
