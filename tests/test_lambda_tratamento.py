@@ -11,13 +11,33 @@ import zipfile
 import test_tratamento_unificado as base
 
 RAIZ = Path(__file__).resolve().parents[1]
-ARQUIVO_ZIP = RAIZ / "lambda" / "tratamento_unificado.zip"
+ARQUIVO_ZIP = RAIZ / "lambda" / "tratamento_unificado_prata_ouro.zip"
 lambda_tratamento = base.carregar("lambda_tratamento", "lambda/tratamento_unificado.py")
 
 
 class TestLambdaTratamento(unittest.TestCase):
+    def test_log_de_entrada_aparece_antes_de_criar_cliente(self):
+        with patch.object(lambda_tratamento, "criar_cliente_s3", side_effect=TimeoutError("simulado")), \
+             patch("builtins.print") as log:
+            with self.assertRaises(TimeoutError):
+                lambda_tratamento.lambda_handler({"bucket": "teste"}, None)
+        self.assertEqual(log.call_args_list[0].args[0], "[INICIO-V2] Handler de tratamento iniciado")
+        self.assertEqual(log.call_args_list[1].args[0], "[INICIO-V2] Criando cliente S3")
+        self.assertTrue(all(chamada.kwargs["flush"] for chamada in log.call_args_list))
+
+    def test_s3_tem_tempo_de_espera_e_tentativas_limitados(self):
+        with patch.object(lambda_tratamento.boto3, "client") as cliente:
+            lambda_tratamento.criar_cliente_s3()
+        config = cliente.call_args.kwargs["config"]
+        self.assertEqual(config.connect_timeout, 5)
+        self.assertEqual(config.read_timeout, 20)
+        self.assertEqual(config.retries["total_max_attempts"], 2)
+
     def test_pacote_sincronizado_sem_arquivos_locais_ou_nativos(self):
-        original = (RAIZ / "etl unificada" / "tratamento_unificado.py").read_bytes()
+        original = (RAIZ / "etl unificada" / "tratamento_unificado.py").read_text(
+            encoding="utf-8-sig").replace("silver/", "prata/").replace("gold/", "ouro/").replace(
+                '"silver"', '"prata"').replace('"gold"', '"ouro"').replace(
+                    "silver -> gold", "prata -> ouro").encode("utf-8")
         self.assertEqual((RAIZ / "lambda" / "tratamento_unificado.py").read_bytes(), original)
         with zipfile.ZipFile(ARQUIVO_ZIP) as pacote:
             nomes = pacote.namelist()
@@ -26,6 +46,7 @@ class TestLambdaTratamento(unittest.TestCase):
             info = json.loads(pacote.read("pacote-tratamento.json"))
             self.assertEqual(info["sha256"], hashlib.sha256(original).hexdigest())
             self.assertEqual(info["handler"], "tratamento_unificado.lambda_handler")
+            self.assertEqual(info["prefixos"], {"entrada": "prata/", "saida": "ouro/"})
             self.assertFalse(any(Path(nome).suffix.lower() in (".dll", ".pyd", ".so", ".pem", ".pyc")
                                  or ".env" in nome or "__pycache__" in nome for nome in nomes))
 
@@ -53,10 +74,10 @@ print('ZIP importa; conector Python puro disponivel')
                                    capture_output=True, text=True, timeout=30)
         self.assertEqual(resultado.returncode, 0, resultado.stderr)
 
-    def test_handler_deploy_silver_para_gold_com_todas_as_dashboards(self):
+    def test_handler_deploy_prata_para_ouro_com_todas_as_dashboards(self):
         pcs, limites, hw, proc = base.fixtures()
-        hardware = "silver/PC1/2026/11/28/PC1_20261128-150000_hardware.csv"
-        processos = hardware.replace("_hardware.csv", "_processos.csv")
+        hardware = "prata/28-11-2026_20-37-14_CAPTURA_HARDWARE.csv"
+        processos = hardware.replace("_HARDWARE.csv", "_PROCESSOS.csv")
         cliente = base.S3Memoria({hardware: base.texto_csv(hw).encode(), processos: base.texto_csv(proc).encode()})
         evento = {"Records": [
             {"eventSource": "aws:s3", "eventName": "ObjectCreated:Put",
@@ -76,8 +97,9 @@ print('ZIP importa; conector Python puro disponivel')
                      "status_pcs.json", "status_torres.json", "saude_mineradoras.json", "alertas.json",
                      "alertas_diarios.json", "processos_destaque.json", "resumo_gerencial.json", "dashboard.json",
                      "PC1/latest.json", "PC1/ultimas-24h.json", "PC2/ultimas-24h.json"):
-            self.assertIn(f"gold/{nome}", cliente.objetos)
-            self.assertIsNotNone(json.loads(cliente.objetos[f"gold/{nome}"]))
+            self.assertIn(f"ouro/{nome}", cliente.objetos)
+            self.assertIsNotNone(json.loads(cliente.objetos[f"ouro/{nome}"]))
+        self.assertFalse(any(chave.startswith(("silver/", "gold/")) for chave in cliente.objetos))
 
 
 if __name__ == "__main__":

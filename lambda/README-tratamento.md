@@ -1,8 +1,8 @@
-# Lambda de tratamento: Prata (silver/) -> Gold (gold/)
+# Lambda de tratamento: Prata (prata/) -> Gold (ouro/)
 
-`tratamento_unificado.py` e a copia de deploy do codigo em `etl unificada/`.
+`tratamento_unificado.py` e a copia de deploy do codigo em `etl unificada/`, com os prefixos S3 adaptados para `prata/` e `ouro/`. A copia local continua usando `silver/` e `gold/`.
 Gera as saidas de Jeff, Amanda, Duda, Arthur e Isaac, incluindo os dois JSONs
-do Panorama e `gold/{HOSTNAME}/ultimas-24h.json` do Isaac.
+do Panorama e `ouro/{HOSTNAME}/ultimas-24h.json` do Isaac.
 Consulte `etl unificada/MAPA_JSONS.md` para os campos por pessoa.
 
 ## Publicar no console AWS
@@ -10,13 +10,13 @@ Consulte `etl unificada/MAPA_JSONS.md` para os campos por pessoa.
 1. Crie a funcao com runtime **Python 3.13**, memoria inicial de **1024 MB** e
    timeout de **900 segundos**. Configure concorrencia reservada de **1** para
    serializar os lotes desta funcao.
-2. Envie `lambda/tratamento_unificado.zip`. O ZIP ja inclui o conector MySQL
+2. Envie `lambda/tratamento_unificado_prata_ouro.zip`. O ZIP ja inclui o conector MySQL
    em Python puro, sem DLLs Windows. Boto3 e fornecido pelo runtime da Lambda.
 3. Handler: **`tratamento_unificado.lambda_handler`**.
 4. Configure o ambiente abaixo com os valores reais do banco.
 5. Adicione o gatilho S3, no mesmo bucket da limpeza: **criacao de objetos**
-   (`s3:ObjectCreated:*`), prefixo **`silver/`**, sufixo **`.csv`**.
-   O nome literal da camada Prata neste projeto e `silver/`, nao `prata/`.
+   (`s3:ObjectCreated:*`), prefixo **`prata/`**, sufixo **`.csv`**.
+   O bucket `monitore2026` usa os prefixos `bronze/`, `prata/` e `ouro/`.
    O console deve adicionar a permissao que permite ao S3 invocar a funcao.
 6. Na role de execucao, habilite logs com `AWSLambdaBasicExecutionRole` e
    adicione `permissoes-tratamento.json`, substituindo `SEU_BUCKET`.
@@ -43,11 +43,11 @@ chaves KMS correspondentes. Nenhum desses recursos e criado pelo build.
 
 ## Comportamento
 
-Ao entrar um CSV de hardware ou processos em `silver/`, a funcao lista a Silver,
+Ao entrar um CSV de hardware ou processos em `prata/`, a funcao lista a Silver,
 le o historico disponivel, consulta cadastros/limites no MySQL e atualiza todos
-os JSONs em `gold/`, no mesmo bucket. Para Isaac, tambem le o JSON Gold anterior
-para mesclar o historico. Objetos em `bronze/` ou `gold/` nao disparam tratamento
-no handler; o gatilho deve ficar restrito a `silver/` para evitar ciclos.
+os JSONs em `ouro/`, no mesmo bucket. Para Isaac, tambem le o JSON Gold anterior
+para mesclar o historico. Objetos em `bronze/` ou `ouro/` nao disparam tratamento
+no handler; o gatilho deve ficar restrito a `prata/` para evitar ciclos.
 
 Hardware e processos chegam separadamente. Uma execucao pode ocorrer antes
 de o outro CSV chegar; o evento seguinte recalcula com ambos quando disponiveis.

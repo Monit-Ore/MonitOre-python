@@ -4,9 +4,9 @@
       "eventSource": "aws:s3",
       "eventName": "ObjectCreated:Put",
       "s3": {
-        "bucket": { "name": "SEU_BUCKET" },
+        "bucket": { "name": "monitore2026" },
         "object": {
-          "key": "silver/PC1/2026/11/28/PC1_20261128-120000_hardware.csv"
+          "key": "prata/28-11-2026_20-37-14_CAPTURA_HARDWARE.csv"
         }
       }
     }

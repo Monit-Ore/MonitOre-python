@@ -338,7 +338,13 @@ def ler_hardware_entrada(origem):
 
 
 def criar_cliente_s3():
-    return boto3.client("s3", region_name=os.getenv("AWS_REGION"))
+    from botocore.config import Config
+
+    return boto3.client(
+        "s3", region_name=os.getenv("AWS_REGION") or None,
+        config=Config(connect_timeout=5, read_timeout=20,
+                      retries={"total_max_attempts": 2, "mode": "standard"}),
+    )
 
 
 def ler_objeto(cliente, bucket, chave):
@@ -803,7 +809,9 @@ def lote_handler(event=None, context=None, cliente=None):
     if not bucket:
         raise ValueError("S3_BUCKET nao configurado para o lote")
 
+    print("[INICIO-V2] Criando cliente S3", flush=True)
     cliente = cliente or criar_cliente_s3()
+    print("[INICIO-V2] Cliente S3 pronto; iniciando lote", flush=True)
     referencia = None
     texto = evento.get("referencia")
     if texto:
@@ -2514,13 +2522,16 @@ def listar_arquivos_silver(origem="local", cliente=None, bucket=None, pasta=None
     if origem == "s3":
         if cliente is None or not bucket:
             raise ValueError("cliente S3 e bucket sao obrigatorios no modo S3.")
+        print(f"[S3] Listando CSVs em s3://{bucket}/silver/", flush=True)
         for chave in sorted(listar_objetos(cliente, bucket, "silver/")):
             if not chave.endswith(".csv"):
                 continue
+            print(f"[S3] Lendo {chave}", flush=True)
             arquivos.append((
                 chave.rsplit("/", 1)[-1],
                 ler_objeto(cliente, bucket, chave).decode("utf-8-sig"),
             ))
+        print(f"[S3] Leitura concluida: {len(arquivos)} CSVs", flush=True)
         return arquivos
 
     pasta = pasta or PASTA_SILVER
@@ -2668,10 +2679,13 @@ def executar(
         limites_registros = []
         limites = {}
     else:
+        print("[MYSQL] Consultando cadastros e limites", flush=True)
         pcs_registros, limites_registros = carregar_dados_banco()
+        print(f"[MYSQL] Consulta concluida: {len(pcs_registros)} PCs", flush=True)
         mapa_pcs = montar_mapa_pcs(pcs_registros)
         limites = montar_mapa_limites(limites_registros)
 
+    print("[TRATAMENTO] Enriquecendo hardware e processos", flush=True)
     hardware, processos, processos_destaque, ignorados = carregar_silver_completo(
         hw_arquivos, proc_arquivos, mapa_pcs
     )
@@ -2754,6 +2768,7 @@ def executar(
 
 def lambda_handler(event, context, cliente=None):
     """Entrada unificada: evento S3 ou chamada agendada; gera todas as saidas."""
+    print("[INICIO-V2] Handler de tratamento iniciado", flush=True)
     evento = event or {}
     if "Records" not in evento:
         return lote_handler(evento, context, cliente)

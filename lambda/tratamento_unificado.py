@@ -1,4 +1,4 @@
-"""Tratamento unificado silver -> gold.
+"""Tratamento unificado prata -> ouro.
 
 Gera, em uma unica execucao, todas as saidas que antes estavam espalhadas
 por tratamento.py, tratamento-amanda.py, tratamento-duda.py e
@@ -49,10 +49,10 @@ import mysql.connector
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 RAIZ_PROJETO = Path(BASE_DIR).parent
-PASTA_SILVER = os.getenv("MONITORE_SILVER_DIR") or str(RAIZ_PROJETO / "silver")
+PASTA_SILVER = os.getenv("MONITORE_SILVER_DIR") or str(RAIZ_PROJETO / "prata")
 PASTA_GOLD = os.getenv(
     "MONITORE_GOLD_DIR",
-    str(RAIZ_PROJETO / "gold"),
+    str(RAIZ_PROJETO / "ouro"),
 )
 PASTA_OURO = os.getenv("MONITORE_OURO_DIR", PASTA_GOLD)
 
@@ -338,7 +338,13 @@ def ler_hardware_entrada(origem):
 
 
 def criar_cliente_s3():
-    return boto3.client("s3", region_name=os.getenv("AWS_REGION"))
+    from botocore.config import Config
+
+    return boto3.client(
+        "s3", region_name=os.getenv("AWS_REGION") or None,
+        config=Config(connect_timeout=5, read_timeout=20,
+                      retries={"total_max_attempts": 2, "mode": "standard"}),
+    )
 
 
 def ler_objeto(cliente, bucket, chave):
@@ -749,7 +755,7 @@ def processar_captura(
 
 def processar_chave_s3(bucket, chave, cliente=None, local=False):
     """Silver (_hardware.csv) -> JSON datado e latest.json na gold."""
-    if not chave.startswith("silver/") or not chave.endswith("_hardware.csv"):
+    if not chave.startswith("prata/") or not chave.endswith("_hardware.csv"):
         raise ValueError(f"chave de silver invalida: {chave}")
 
     cliente = cliente or criar_cliente_s3()
@@ -765,18 +771,18 @@ def processar_chave_s3(bucket, chave, cliente=None, local=False):
         hostname=hostname,
     )
 
-    chave_gold = chave_objeto("gold", hostname, instante, extensao="json")
+    chave_gold = chave_objeto("ouro", hostname, instante, extensao="json")
     corpo = json_para_bytes(payload)
-    for destino in (chave_gold, f"gold/{hostname}/latest.json"):
+    for destino in (chave_gold, f"ouro/{hostname}/latest.json"):
         cliente.put_object(
             Bucket=bucket,
             Key=destino,
             Body=corpo,
             ContentType="application/json",
         )
-        print(f"silver -> gold: {destino}")
+        print(f"prata -> ouro: {destino}")
 
-    return {"chave": chave_gold, "latest": f"gold/{hostname}/latest.json"}
+    return {"chave": chave_gold, "latest": f"ouro/{hostname}/latest.json"}
 
 
 def torre_handler(event, context, cliente=None):
@@ -788,7 +794,7 @@ def torre_handler(event, context, cliente=None):
         chave = unquote_plus(objeto.get("object", {}).get("key", ""))
         bucket = objeto.get("bucket", {}).get("name")
 
-        if not bucket or not chave.startswith("silver/") or not chave.endswith("_hardware.csv"):
+        if not bucket or not chave.startswith("prata/") or not chave.endswith("_hardware.csv"):
             continue
 
         processados.append(processar_chave_s3(bucket, chave, cliente=cliente))
@@ -803,7 +809,9 @@ def lote_handler(event=None, context=None, cliente=None):
     if not bucket:
         raise ValueError("S3_BUCKET nao configurado para o lote")
 
+    print("[INICIO-V2] Criando cliente S3", flush=True)
     cliente = cliente or criar_cliente_s3()
+    print("[INICIO-V2] Cliente S3 pronto; iniciando lote", flush=True)
     referencia = None
     texto = evento.get("referencia")
     if texto:
@@ -1797,11 +1805,11 @@ def gravar_panorama(saidas, cliente=None, bucket=None):
         for nome, registros in dados.items():
             cliente.put_object(
                 Bucket=bucket,
-                Key=f"gold/{nome}",
+                Key=f"ouro/{nome}",
                 Body=json_para_bytes(registros),
                 ContentType="application/json",
             )
-            print(f"silver -> gold: gold/{nome}")
+            print(f"prata -> ouro: ouro/{nome}")
 
     return dados
 
@@ -2462,7 +2470,7 @@ def ler_isaac_existente(hostname, cliente=None, bucket=None):
     nome = f"{hostname}/ultimas-24h.json"
     try:
         if cliente is not None and bucket:
-            bruto = ler_objeto(cliente, bucket, f"gold/{nome}").decode("utf-8-sig")
+            bruto = ler_objeto(cliente, bucket, f"ouro/{nome}").decode("utf-8-sig")
         else:
             bruto = (Path(PASTA_GOLD) / nome).read_text(encoding="utf-8-sig")
     except FileNotFoundError:
@@ -2514,13 +2522,16 @@ def listar_arquivos_silver(origem="local", cliente=None, bucket=None, pasta=None
     if origem == "s3":
         if cliente is None or not bucket:
             raise ValueError("cliente S3 e bucket sao obrigatorios no modo S3.")
-        for chave in sorted(listar_objetos(cliente, bucket, "silver/")):
+        print(f"[S3] Listando CSVs em s3://{bucket}/prata/", flush=True)
+        for chave in sorted(listar_objetos(cliente, bucket, "prata/")):
             if not chave.endswith(".csv"):
                 continue
+            print(f"[S3] Lendo {chave}", flush=True)
             arquivos.append((
                 chave.rsplit("/", 1)[-1],
                 ler_objeto(cliente, bucket, chave).decode("utf-8-sig"),
             ))
+        print(f"[S3] Leitura concluida: {len(arquivos)} CSVs", flush=True)
         return arquivos
 
     pasta = pasta or PASTA_SILVER
@@ -2571,14 +2582,14 @@ def gravar_saida_flat(nome, dados, cliente=None, bucket=None):
     if cliente is not None and bucket:
         cliente.put_object(
             Bucket=bucket,
-            Key=f"gold/{nome}",
+            Key=f"ouro/{nome}",
             Body=json_para_bytes(dados),
             ContentType="application/json",
         )
-        print(f"silver -> gold: gold/{nome}")
+        print(f"prata -> ouro: ouro/{nome}")
     else:
         escrever_json_local(os.path.join(PASTA_GOLD, nome), dados)
-        print(f"Gerado: gold/{nome}")
+        print(f"Gerado: ouro/{nome}")
 
 
 def gravar_torre_em_lote(hw_arquivos, mapa_pcs, limites, cliente=None, bucket=None):
@@ -2604,15 +2615,15 @@ def gravar_torre_em_lote(hw_arquivos, mapa_pcs, limites, cliente=None, bucket=No
             )
             corpo = json_para_bytes(payload)
             if cliente is not None and bucket:
-                chave_gold = chave_objeto("gold", hostname, instante, extensao="json")
-                for destino in (chave_gold, f"gold/{hostname}/latest.json"):
+                chave_gold = chave_objeto("ouro", hostname, instante, extensao="json")
+                for destino in (chave_gold, f"ouro/{hostname}/latest.json"):
                     cliente.put_object(
                         Bucket=bucket,
                         Key=destino,
                         Body=corpo,
                         ContentType="application/json",
                     )
-                    print(f"silver -> gold: {destino}")
+                    print(f"prata -> ouro: {destino}")
             else:
                 caminho = caminho_torre_local(hostname, instante)
                 escrever_json_local(caminho, payload)
@@ -2668,10 +2679,13 @@ def executar(
         limites_registros = []
         limites = {}
     else:
+        print("[MYSQL] Consultando cadastros e limites", flush=True)
         pcs_registros, limites_registros = carregar_dados_banco()
+        print(f"[MYSQL] Consulta concluida: {len(pcs_registros)} PCs", flush=True)
         mapa_pcs = montar_mapa_pcs(pcs_registros)
         limites = montar_mapa_limites(limites_registros)
 
+    print("[TRATAMENTO] Enriquecendo hardware e processos", flush=True)
     hardware, processos, processos_destaque, ignorados = carregar_silver_completo(
         hw_arquivos, proc_arquivos, mapa_pcs
     )
@@ -2754,6 +2768,7 @@ def executar(
 
 def lambda_handler(event, context, cliente=None):
     """Entrada unificada: evento S3 ou chamada agendada; gera todas as saidas."""
+    print("[INICIO-V2] Handler de tratamento iniciado", flush=True)
     evento = event or {}
     if "Records" not in evento:
         return lote_handler(evento, context, cliente)
@@ -2763,7 +2778,7 @@ def lambda_handler(event, context, cliente=None):
                 or not registro.get("eventName", "").startswith("ObjectCreated:")):
             continue
         chave = unquote_plus(registro["s3"]["object"]["key"])
-        if chave.startswith("silver/") and chave.lower().endswith(("_hardware.csv", "_processos.csv")):
+        if chave.startswith("prata/") and chave.lower().endswith(("_hardware.csv", "_processos.csv")):
             buckets.add(registro["s3"]["bucket"]["name"])
     return {"statusCode": 200, "processados": [
         lote_handler({"bucket": bucket}, context, cliente)["body"]
@@ -2775,8 +2790,8 @@ def main():
     global PASTA_SILVER, PASTA_GOLD, PASTA_OURO
     carregar_env()
     CONFIG_BANCO.update(configurar_banco())
-    PASTA_SILVER = os.getenv("MONITORE_SILVER_DIR") or str(RAIZ_PROJETO / "silver")
-    PASTA_GOLD = os.getenv("MONITORE_GOLD_DIR") or str(RAIZ_PROJETO / "gold")
+    PASTA_SILVER = os.getenv("MONITORE_SILVER_DIR") or str(RAIZ_PROJETO / "prata")
+    PASTA_GOLD = os.getenv("MONITORE_GOLD_DIR") or str(RAIZ_PROJETO / "ouro")
     PASTA_OURO = os.getenv("MONITORE_OURO_DIR") or PASTA_GOLD
     parser = argparse.ArgumentParser(
         description="Tratamento unificado MonitOre (todas as dashboards)"

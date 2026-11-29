@@ -2,26 +2,26 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "ListarSilver",
+      "Sid": "ListarPrata",
       "Effect": "Allow",
       "Action": "s3:ListBucket",
       "Resource": "arn:aws:s3:::SEU_BUCKET",
-      "Condition": { "StringLike": { "s3:prefix": ["silver/*"] } }
+      "Condition": { "StringLike": { "s3:prefix": ["prata/*"] } }
     },
     {
-      "Sid": "LerSilverEHistoricoIsaac",
+      "Sid": "LerPrataEHistoricoIsaac",
       "Effect": "Allow",
       "Action": "s3:GetObject",
       "Resource": [
-        "arn:aws:s3:::SEU_BUCKET/silver/*",
-        "arn:aws:s3:::SEU_BUCKET/gold/*/ultimas-24h.json"
+        "arn:aws:s3:::SEU_BUCKET/prata/*",
+        "arn:aws:s3:::SEU_BUCKET/ouro/*/ultimas-24h.json"
       ]
     },
     {
-      "Sid": "GravarGold",
+      "Sid": "GravarOuro",
       "Effect": "Allow",
       "Action": "s3:PutObject",
-      "Resource": "arn:aws:s3:::SEU_BUCKET/gold/*"
+      "Resource": "arn:aws:s3:::SEU_BUCKET/ouro/*"
     }
   ]
 }
