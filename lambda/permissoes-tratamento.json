@@ -1,0 +1,27 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListarSilver",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::SEU_BUCKET",
+      "Condition": { "StringLike": { "s3:prefix": ["silver/*"] } }
+    },
+    {
+      "Sid": "LerSilverEHistoricoIsaac",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": [
+        "arn:aws:s3:::SEU_BUCKET/silver/*",
+        "arn:aws:s3:::SEU_BUCKET/gold/*/ultimas-24h.json"
+      ]
+    },
+    {
+      "Sid": "GravarGold",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::SEU_BUCKET/gold/*"
+    }
+  ]
+}

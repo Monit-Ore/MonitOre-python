@@ -122,6 +122,8 @@ def configurar_banco():
         "database": os.getenv("DB_DATABASE") or os.getenv("MYSQL_DATABASE") or os.getenv("DB_NAME") or "monitore",
         "port": int(os.getenv("DB_PORT") or os.getenv("MYSQL_PORT") or "3306"),
         "connection_timeout": 10,
+        # Permite empacotar no Windows para Lambda Linux sem extensoes nativas.
+        "use_pure": True,
     }
 
 

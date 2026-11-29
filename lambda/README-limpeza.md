@@ -66,13 +66,16 @@ Handler: `limpeza_unificada.lambda_handler`. Runtime Python 3.13.
 Gatilho: `ObjectCreated`, prefixo `bronze/`, sufixo `.csv`.
 
 Exemplo: `bronze/PC1/2026/11/28/PC1_20261128-120000_hardware.csv` vira
-`silver/PC1/2026/11/28/PC1_20261128-120000_hardware.csv` no mesmo bucket.
-Somente a camada muda. O tratamento unificado le esses caminhos diretamente.
+`prata/PC1/2026/11/28/PC1_20261128-120000_hardware.csv` no mesmo bucket.
+Somente a camada muda. Para o bucket `monitore2026`, o fluxo da limpeza e
+`monitore2026/bronze/` -> `monitore2026/prata/`.
+O tratamento da Lambda ainda usa `silver/` -> `gold/` e precisa ser ajustado
+para `prata/` -> `ouro/` antes de conectar as duas funcoes.
 JSONs de manifesto e objetos fora da Bronze sao ignorados.
 
 Role: logs no CloudWatch, `s3:GetObject` e `s3:GetObjectVersion` em
 `arn:aws:s3:::SEU_BUCKET/bronze/*`, `s3:PutObject` em
-`arn:aws:s3:::SEU_BUCKET/silver/*`. Para SSE-KMS, permita tambem o uso da chave.
+`arn:aws:s3:::SEU_BUCKET/prata/*`. Para SSE-KMS, permita tambem o uso da chave.
 Nao precisa de MySQL, senha ou chaves AWS no codigo; usa a role da funcao.
 Boto3 ja vem no runtime da Lambda.
 
@@ -102,6 +105,7 @@ python -m unittest discover -s tests -p test_limpeza_unificada.py -v
 python -m unittest discover -s tests -p test_pipeline_unificado.py -v
 ```
 
-Os testes de integracao escrevem lotes usando a captura unificada, passam
-pela limpeza e executam o tratamento para gerar os JSONs. Usam dados ficticios,
+O teste local de integracao escreve lotes usando a captura unificada, passa
+pela limpeza e executa o tratamento para gerar os JSONs. O teste S3 valida
+captura -> Bronze -> limpeza -> Prata. Usam dados ficticios,
 cadastros simulados e S3 em memoria; nao coletam hardware nem acessam AWS/MySQL.

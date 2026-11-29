@@ -1,0 +1,14 @@
+{
+  "Records": [
+    {
+      "eventSource": "aws:s3",
+      "eventName": "ObjectCreated:Put",
+      "s3": {
+        "bucket": { "name": "SEU_BUCKET" },
+        "object": {
+          "key": "silver/PC1/2026/11/28/PC1_20261128-120000_hardware.csv"
+        }
+      }
+    }
+  ]
+}

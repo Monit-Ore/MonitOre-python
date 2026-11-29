@@ -85,7 +85,7 @@ class TestLimpeza(unittest.TestCase):
         entrada = evento(chave)
         entrada["Records"][0]["s3"]["object"]["versionId"] = "v1"
         resposta = limpeza.lambda_handler(entrada, None, cliente)
-        destino = chave.replace("bronze/", "silver/", 1)
+        destino = chave.replace("bronze/", "prata/", 1)
         self.assertEqual(resposta["processados"][0]["chave"], destino)
         self.assertTrue(cliente.gravados[destino].startswith(b"\xef\xbb\xbf"))
         self.assertEqual(cliente.leituras[0]["VersionId"], "v1")
@@ -94,7 +94,7 @@ class TestLimpeza(unittest.TestCase):
         self.assertEqual(cliente.gravados, antes)
 
     def test_eventos_ignorados_sem_cliente(self):
-        for chave in ("silver/PC_hardware.csv", "bronze/lote.json", "bronze/outro.csv"):
+        for chave in ("prata/PC_hardware.csv", "silver/PC_hardware.csv", "bronze/lote.json", "bronze/outro.csv"):
             self.assertEqual(limpeza.lambda_handler(evento(chave), None)["ignorados"], 1)
         self.assertEqual(limpeza.lambda_handler({"Event": "s3:TestEvent"}, None)["processados"], [])
 

@@ -1,5 +1,6 @@
 """Limpeza da captura unificada para o tratamento unificado, local ou Lambda.
 
+Na Lambda, le bronze/ e grava em prata/ no mesmo bucket.
 Preserva os cabecalhos e o historico de hardware/processos que alimentam
 Jeff, Amanda, Duda e Arthur. A limpeza valida medidas; os limites de alerta,
 classificacoes e previsoes sao responsabilidade do tratamento.
@@ -193,7 +194,7 @@ def processar(bucket, chave, cliente, versao=None):
     finally:
         corpo.close()
     conteudo, contagens = limpar_texto(texto, tipo)
-    destino = "silver/" + chave.split("/", 1)[1]
+    destino = "prata/" + chave.split("/", 1)[1]
     cliente.put_object(
         Bucket=bucket, Key=destino, Body=conteudo.encode("utf-8-sig"),
         ContentType="text/csv; charset=utf-8",

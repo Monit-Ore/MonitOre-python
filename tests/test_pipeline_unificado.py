@@ -60,7 +60,7 @@ class TestPipeline(unittest.TestCase):
             self.assertEqual(resultado["erros"], {})
             self.conferir_saidas(lambda nome: json.loads((raiz / "gold" / nome).read_text(encoding="utf-8")))
 
-    def test_fluxo_s3_com_chaves_produzidas_pela_captura(self):
+    def test_fluxo_s3_captura_para_prata(self):
         cliente = S3Pipeline()
         with tempfile.TemporaryDirectory() as pasta:
             lote, pcs, limites = self.criar_captura(pasta, cliente)
@@ -72,11 +72,12 @@ class TestPipeline(unittest.TestCase):
         self.assertEqual(len(resultado["processados"]), 2)
         for arquivo in resultado["processados"]:
             self.assertEqual(arquivo["invalidas"], 0)
+            self.assertEqual(arquivo["chave"], arquivo["origem"].replace("bronze/", "prata/", 1))
             self.assertIn(arquivo["origem"], cliente.objetos)
             self.assertIn(arquivo["chave"], cliente.objetos)
-        with patch.object(tratamento, "carregar_dados_banco", return_value=(pcs, limites)):
-            tratamento.lote_handler({"bucket": "teste", "referencia": contratos.AGORA.isoformat()}, None, cliente)
-        self.conferir_saidas(lambda nome: json.loads(cliente.objetos[f"gold/{nome}"]))
+            registros = tratamento.ler_csv_texto(cliente.objetos[arquivo["chave"]].decode("utf-8-sig"))
+            self.assertEqual(len(registros), arquivo["validas"])
+        self.assertFalse(any(chave.startswith("silver/") for chave in cliente.objetos))
 
 
 if __name__ == "__main__":
