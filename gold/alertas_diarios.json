@@ -1,0 +1,10 @@
+[
+  {
+    "DATA": "28/11/2026",
+    "ID_MINERADORA": 2,
+    "MINERADORA": "Vale S.A.",
+    "COMPONENTE": "RAM",
+    "TIPO_ALERTA": "Atenção",
+    "QUANTIDADE": 1
+  }
+]

@@ -1,0 +1,219 @@
+{
+  "geradoEm": "2026-11-29T00:07:33.553179Z",
+  "identificador": "28-11-2026_20-37-14_LIMPEZA_HARDWARE",
+  "hostname": "DESKTOP-F4MAR6J",
+  "capturadoEm": "2026-11-28T20:37:14Z",
+  "componentesMonitorados": [
+    {
+      "componente": "CPU",
+      "valor": 24.4,
+      "status": "NORMAL"
+    },
+    {
+      "componente": "RAM",
+      "valor": 83.2,
+      "status": "ALERTA"
+    },
+    {
+      "componente": "Disco",
+      "valor": 58.37,
+      "status": "NORMAL"
+    }
+  ],
+  "torre": {
+    "id": 1,
+    "codigo": "Torre-Vale-01",
+    "nome": "Torre Vale 01",
+    "mineradora": "Vale S.A.",
+    "hostname": "DESKTOP-F4MAR6J"
+  },
+  "componentes": {
+    "cpu": {
+      "label": "CPU",
+      "cor": "#ffd741",
+      "corLimite": "#ffd741",
+      "alerta": 80.0,
+      "critico": 90.0
+    },
+    "ram": {
+      "label": "RAM",
+      "cor": "#3498db",
+      "corLimite": "#3498db",
+      "alerta": 80.0,
+      "critico": 90.0
+    },
+    "disco": {
+      "label": "Disco",
+      "cor": "#c49af5",
+      "corLimite": "#c49af5",
+      "alerta": 80.0,
+      "critico": 90.0
+    }
+  },
+  "barrasAlertas": {
+    "totais": [
+      0,
+      1,
+      0
+    ],
+    "limites": [
+      10.0,
+      10.0,
+      10.0
+    ],
+    "cor": "#ffd741",
+    "periodo": "dia do arquivo mais recente",
+    "dataIso": "2026-11-28",
+    "data": "28/11/2026",
+    "inicio": "2026-11-28T00:00:00.000Z",
+    "fim": "2026-11-28T23:59:59.999Z"
+  },
+  "alertasDiarios": {
+    "datas": [
+      "2026-11-28"
+    ],
+    "exemplo": [
+      false
+    ],
+    "serie": {
+      "cpu": [
+        2
+      ],
+      "ram": [
+        50
+      ],
+      "disco": [
+        0
+      ]
+    },
+    "limites": {
+      "cpu": 10.0,
+      "ram": 10.0,
+      "disco": 10.0
+    },
+    "cores": {
+      "cpu": "#ffd741",
+      "ram": "#3498db",
+      "disco": "#c49af5"
+    }
+  },
+  "historico": [
+    {
+      "dataHora": "28/11/2026 20:37:28",
+      "mineradora": "Vale S.A.",
+      "componente": "RAM",
+      "valor": 87.6,
+      "alerta": 80.0,
+      "critico": 90.0,
+      "status": "ATENÇÃO"
+    },
+    {
+      "dataHora": "28/11/2026 20:38:34",
+      "mineradora": "Vale S.A.",
+      "componente": "RAM",
+      "valor": 87.3,
+      "alerta": 80.0,
+      "critico": 90.0,
+      "status": "ATENÇÃO"
+    },
+    {
+      "dataHora": "28/11/2026 20:39:01",
+      "mineradora": "Vale S.A.",
+      "componente": "RAM",
+      "valor": 87.5,
+      "alerta": 80.0,
+      "critico": 90.0,
+      "status": "ATENÇÃO"
+    },
+    {
+      "dataHora": "28/11/2026 20:40:34",
+      "mineradora": "Vale S.A.",
+      "componente": "RAM",
+      "valor": 87.6,
+      "alerta": 80.0,
+      "critico": 90.0,
+      "status": "ATENÇÃO"
+    },
+    {
+      "dataHora": "28/11/2026 20:41:39",
+      "mineradora": "Vale S.A.",
+      "componente": "RAM",
+      "valor": 87.1,
+      "alerta": 80.0,
+      "critico": 90.0,
+      "status": "ATENÇÃO"
+    },
+    {
+      "dataHora": "28/11/2026 20:42:46",
+      "mineradora": "Vale S.A.",
+      "componente": "RAM",
+      "valor": 87.3,
+      "alerta": 80.0,
+      "critico": 90.0,
+      "status": "ATENÇÃO"
+    },
+    {
+      "dataHora": "28/11/2026 20:43:12",
+      "mineradora": "Vale S.A.",
+      "componente": "CPU",
+      "valor": 90.0,
+      "alerta": 80.0,
+      "critico": 90.0,
+      "status": "CRÍTICO"
+    },
+    {
+      "dataHora": "28/11/2026 20:43:33",
+      "mineradora": "Vale S.A.",
+      "componente": "RAM",
+      "valor": 90.6,
+      "alerta": 80.0,
+      "critico": 90.0,
+      "status": "CRÍTICO"
+    },
+    {
+      "dataHora": "28/11/2026 20:44:38",
+      "mineradora": "Vale S.A.",
+      "componente": "RAM",
+      "valor": 82.7,
+      "alerta": 80.0,
+      "critico": 90.0,
+      "status": "ATENÇÃO"
+    },
+    {
+      "dataHora": "28/11/2026 20:45:30",
+      "mineradora": "Vale S.A.",
+      "componente": "RAM",
+      "valor": 83.4,
+      "alerta": 80.0,
+      "critico": 90.0,
+      "status": "ATENÇÃO"
+    },
+    {
+      "dataHora": "28/11/2026 20:46:23",
+      "mineradora": "Vale S.A.",
+      "componente": "RAM",
+      "valor": 83.3,
+      "alerta": 80.0,
+      "critico": 90.0,
+      "status": "ATENÇÃO"
+    },
+    {
+      "dataHora": "28/11/2026 20:47:41",
+      "mineradora": "Vale S.A.",
+      "componente": "RAM",
+      "valor": 83.3,
+      "alerta": 80.0,
+      "critico": 90.0,
+      "status": "ATENÇÃO"
+    },
+    {
+      "dataHora": "28/11/2026 20:48:07",
+      "mineradora": "Vale S.A.",
+      "componente": "RAM",
+      "valor": 83.2,
+      "alerta": 80.0,
+      "critico": 90.0,
+      "status": "ATENÇÃO"
+    }
+  ]
+}

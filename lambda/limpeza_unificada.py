@@ -1,10 +1,19 @@
-"""Lambda S3: limpa os CSVs do Captura unificado de bronze/ para silver/."""
+"""Limpeza da captura unificada para o tratamento unificado, local ou Lambda.
 
+Preserva os cabecalhos e o historico de hardware/processos que alimentam
+Jeff, Amanda, Duda e Arthur. A limpeza valida medidas; os limites de alerta,
+classificacoes e previsoes sao responsabilidade do tratamento.
+"""
+
+import argparse
 import csv
 import io
+import json
 import logging
 import math
 from datetime import datetime
+from pathlib import Path
+import tempfile
 from urllib.parse import unquote_plus
 
 LOGGER = logging.getLogger(__name__)
@@ -31,19 +40,21 @@ INTEIROS = {"PID", "QTD_PROCESSOS", "RODADA"}
 AUSENTES = {"", "NA", "N/A", "NONE", "NULL"}
 
 
-def tipo_da_chave(chave):
-    if not chave.startswith("bronze/"):
-        return None
-    nome = chave.rsplit("/", 1)[-1].lower()
+def tipo_do_arquivo(nome):
+    nome = str(nome).rsplit("/", 1)[-1].lower()
     for tipo in COLUNAS:
         if nome.endswith(f"_{tipo}.csv"):
             return tipo
     return None
 
 
+def tipo_da_chave(chave):
+    return tipo_do_arquivo(chave) if chave.startswith("bronze/") else None
+
+
 def normalizar_numero(texto, campo):
     if texto.upper() in AUSENTES:
-        if campo in ("PID", "RODADA", "QTD_PROCESSOS"):
+        if campo in ("PID", "RODADA"):
             raise ValueError(f"{campo} ausente")
         return ""
     valor = float(texto.replace(",", "."))
@@ -69,6 +80,11 @@ def limpar_texto(texto, tipo):
     faltantes = set(colunas) - set(cabecalho)
     if faltantes:
         raise ValueError(f"Colunas obrigatorias ausentes: {sorted(faltantes)}")
+    if any(not campo for campo in cabecalho):
+        raise ValueError("CSV com coluna sem nome")
+    # O tratamento compartilha o historico completo entre Amanda e Arthur.
+    # Campos adicionais da captura nao podem desaparecer na Silver.
+    colunas_saida = list(colunas) + [campo for campo in cabecalho if campo not in colunas]
 
     validos, vistos = [], set()
     contagens = {"entradas": 0, "validas": 0, "invalidas": 0, "duplicadas": 0}
@@ -110,11 +126,58 @@ def limpar_texto(texto, tipo):
         int(item[1].get("PID", 0)), item[1].get("PROCESSO", ""),
     ))
     saida = io.StringIO(newline="")
-    escritor = csv.DictWriter(saida, fieldnames=colunas, delimiter=";", extrasaction="ignore")
+    escritor = csv.DictWriter(saida, fieldnames=colunas_saida, delimiter=";")
     escritor.writeheader()
     escritor.writerows(registro for _, registro in validos)
     contagens["validas"] = len(validos)
     return saida.getvalue(), contagens
+
+
+def processar_arquivo(origem, destino):
+    """Limpa arquivo local sem alterar o original; publica por substituicao atomica."""
+    origem, destino = Path(origem).resolve(), Path(destino).resolve()
+    if origem == destino:
+        raise ValueError("A Silver deve ter caminho diferente da captura original")
+    tipo = tipo_do_arquivo(origem.name)
+    if tipo is None:
+        raise ValueError(f"Arquivo de captura invalido: {origem.name}")
+    conteudo, contagens = limpar_texto(origem.read_text(encoding="utf-8-sig"), tipo)
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    temporario = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8-sig", newline="", dir=destino.parent,
+            prefix="limpeza_", suffix=".tmp", delete=False,
+        ) as arquivo:
+            temporario = Path(arquivo.name)
+            arquivo.write(conteudo)
+        temporario.replace(destino)
+    finally:
+        if temporario is not None and temporario.exists():
+            temporario.unlink()
+    return {"origem": str(origem), "chave": str(destino), **contagens}
+
+
+def processar_pasta(entrada, saida):
+    """Gera a Silver local aceitando nomes CAPTURA e chaves particionadas."""
+    entrada, saida = Path(entrada).resolve(), Path(saida).resolve()
+    if not entrada.is_dir():
+        raise FileNotFoundError(f"Pasta de captura nao encontrada: {entrada}")
+    if entrada == saida or saida in entrada.parents:
+        raise ValueError("A pasta de saida deve ser diferente e nao conter a entrada")
+    arquivos = sorted(
+        caminho for caminho in entrada.rglob("*")
+        if caminho.is_file() and tipo_do_arquivo(caminho.name)
+        and saida not in caminho.parents
+    )
+    if not arquivos:
+        raise FileNotFoundError(f"Nenhum CSV de hardware/processos em {entrada}")
+    resultados = []
+    for origem in arquivos:
+        relativo = origem.relative_to(entrada)
+        nome = relativo.name.replace("_CAPTURA_", "_LIMPEZA_")
+        resultados.append(processar_arquivo(origem, saida / relativo.parent / nome))
+    return resultados
 
 
 def processar(bucket, chave, cliente, versao=None):
@@ -160,3 +223,15 @@ def lambda_handler(event, context, cliente=None):
             registro["s3"]["bucket"]["name"], chave, cliente, objeto.get("versionId")
         ))
     return {"statusCode": 200, "processados": processados, "ignorados": ignorados}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Limpeza unificada: captura -> Silver")
+    parser.add_argument("--entrada", required=True, help="Pasta dos CSVs de captura/Bronze")
+    parser.add_argument("--saida", required=True, help="Pasta Silver para o tratamento unificado")
+    args = parser.parse_args()
+    print(json.dumps(processar_pasta(args.entrada, args.saida), ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

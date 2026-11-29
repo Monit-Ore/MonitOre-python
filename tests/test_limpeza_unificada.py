@@ -2,6 +2,7 @@ import csv
 import importlib.util
 import io
 from pathlib import Path
+import tempfile
 import unittest
 from urllib.parse import quote_plus
 
@@ -100,6 +101,60 @@ class TestLimpeza(unittest.TestCase):
     def test_erro_s3_propaga(self):
         with self.assertRaises(KeyError):
             limpeza.lambda_handler(evento("bronze/pc_hardware.csv"), None, S3Memoria({}))
+
+    def test_captura_somente_disco_preserva_quantidade_ausente(self):
+        linha = hardware(CPU_TOTAL_PCT="", RAM_TOTAL_PCT="", RAM_TOTAL_MB="", QTD_PROCESSOS="")
+        texto, contagens = limpeza.limpar_texto(csv_texto("hardware", [linha]), "hardware")
+        self.assertEqual(contagens["validas"], 1)
+        registro = next(csv.DictReader(io.StringIO(texto), delimiter=";"))
+        self.assertEqual(registro["QTD_PROCESSOS"], "")
+        self.assertEqual(registro["DISCO_TOTAL_PCT"], "40.0")
+        self.assertEqual(registro["CPU_TOTAL_PCT"], "")
+
+    def test_coluna_adicional_preservada(self):
+        texto = csv_texto("hardware", [hardware()])
+        linhas = list(csv.reader(io.StringIO(texto), delimiter=";"))
+        linhas[0].append("ORIGEM_SENSOR")
+        linhas[1].append("sensor;á")
+        saida = io.StringIO()
+        csv.writer(saida, delimiter=";").writerows(linhas)
+        limpo, _ = limpeza.limpar_texto(saida.getvalue(), "hardware")
+        self.assertEqual(next(csv.DictReader(io.StringIO(limpo), delimiter=";"))["ORIGEM_SENSOR"], "sensor;á")
+
+    def test_sem_processos_preserva_cabecalho(self):
+        texto, contagens = limpeza.limpar_texto(csv_texto("processos", []), "processos")
+        self.assertEqual(contagens["validas"], 0)
+        self.assertEqual(csv.DictReader(io.StringIO(texto), delimiter=";").fieldnames,
+                         list(limpeza.COLUNAS["processos"]))
+
+    def test_local_preserva_originais_e_subpastas(self):
+        with tempfile.TemporaryDirectory() as pasta:
+            entrada = Path(pasta) / "bronze"
+            origem = entrada / "PC" / "PC_20261128-120000_hardware.csv"
+            origem.parent.mkdir(parents=True)
+            original = csv_texto("hardware", [hardware()]).encode("utf-8-sig")
+            origem.write_bytes(original)
+            saida = entrada / "silver"
+            for _ in range(2):
+                resultados = limpeza.processar_pasta(entrada, saida)
+                self.assertEqual(len(resultados), 1)
+                self.assertEqual(resultados[0]["validas"], 1)
+            self.assertEqual(origem.read_bytes(), original)
+            self.assertTrue((saida / origem.relative_to(entrada)).exists())
+            with self.assertRaises(ValueError):
+                limpeza.processar_pasta(entrada, entrada)
+            with self.assertRaises(ValueError):
+                limpeza.processar_arquivo(origem, origem)
+
+    def test_arquivo_invalido_nao_substitui_silver(self):
+        with tempfile.TemporaryDirectory() as pasta:
+            origem = Path(pasta) / "teste_CAPTURA_HARDWARE.csv"
+            destino = Path(pasta) / "teste_LIMPEZA_HARDWARE.csv"
+            origem.write_text("invalido", encoding="utf-8")
+            destino.write_bytes(b"silver anterior")
+            with self.assertRaises(ValueError):
+                limpeza.processar_arquivo(origem, destino)
+            self.assertEqual(destino.read_bytes(), b"silver anterior")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,31 @@
+[
+  {
+    "ID_ALERTA": "7f5c260163f8",
+    "CONFIRMADA_EM": "2026-11-28T20:38:20",
+    "DATA": "28/11/2026",
+    "HORA": "20:38:20",
+    "ID_PC_INDUSTRIAL": 1,
+    "PC_INDUSTRIAL": "DESKTOP-F4MAR6J",
+    "ID_TORRE": 1,
+    "CODIGO_TORRE": "Torre-Vale-01",
+    "NOME_TORRE": "Torre Vale 01",
+    "ID_MINERADORA": 2,
+    "MINERADORA": "Vale S.A.",
+    "COMPONENTE": "RAM",
+    "TIPO_ALERTA": "Atenção",
+    "VALOR": 87.2,
+    "VALORES_JANELA": [
+      87.5,
+      87.6,
+      87.5,
+      87.4,
+      87.0,
+      87.2
+    ],
+    "LIMITE_ATENCAO": 80.0,
+    "LIMITE_CRITICO": 90.0,
+    "PRIMEIRA_LEITURA": "2026-11-28T20:37:14",
+    "QUANTIDADE_LEITURAS": 6,
+    "TORRE": "Torre Vale 01"
+  }
+]

@@ -163,7 +163,20 @@ def criar_cliente_s3():
     except ImportError as erro:
         raise RuntimeError("Dependência ausente: instale boto3.") from erro
 
-    parametros = {"region_name": os.getenv("AWS_REGION")}
+    regiao = next(
+        (valor.strip() for nome in ("AWS_REGION", "AWS_DEFAULT_REGION", "S3_REGION")
+         if (valor := os.getenv(nome)) and valor.strip()),
+        None,
+    )
+    if not regiao:
+        regiao = (boto3.session.Session().region_name or "").strip()
+    if not regiao:
+        raise ValueError(
+            "Regiao AWS nao configurada. Defina AWS_REGION com a regiao do bucket "
+            "no .env.dev/.env ou no ambiente (exemplo: us-east-1). "
+            "Para capturar apenas localmente, use --sem-s3."
+        )
+    parametros = {"region_name": regiao}
     chave = os.getenv("AWS_ACCESS_KEY_ID")
     segredo = os.getenv("AWS_SECRET_ACCESS_KEY")
     token = os.getenv("AWS_SESSION_TOKEN")
@@ -539,9 +552,16 @@ def executar_captura_real(args):
     if not hostname:
         raise ValueError("Nao foi possivel identificar o hostname.")
 
+    bucket = (args.bucket or "").strip() or (os.getenv("S3_BUCKET") or "").strip()
+    if not args.sem_s3 and not bucket:
+        raise ValueError(
+            "Bucket de destino nao configurado. Defina S3_BUCKET no .env.dev/.env "
+            "ou no ambiente, ou informe --bucket NOME_DO_BUCKET. "
+            "Use apenas o nome, sem s3:// e sem /bronze. "
+            "Para capturar apenas localmente, use --sem-s3."
+        )
     pc, componentes, nomes_banco = consultar_configuracao_pc(hostname)
     cliente_s3 = None if args.sem_s3 else criar_cliente_s3()
-    bucket = args.bucket or os.getenv("S3_BUCKET")
 
     print("=" * 60)
     print("MONITORE - CAPTURA REAL UNIFICADA")
